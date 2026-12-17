@@ -1,0 +1,24 @@
+# LeafoleOS .gitignore
+
+# Build artifacts / generated outputs
+/Build/output/*
+!/Build/output/.gitkeep
+/Build/initramfs/*
+!/Build/initramfs/.gitkeep
+/Build/kernel-build/
+
+# ISO staging (generated). Keep only the GRUB config template.
+Build/iso/boot/bzImage
+Build/iso/boot/initramfs.cpio.gz
+Build/iso/boot/*.img
+Build/iso/boot/grub/*
+!/Build/iso/boot/grub/grub.cfg
+
+# Common local junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

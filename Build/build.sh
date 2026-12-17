@@ -624,8 +624,8 @@ cp -f "$INITRAMFS_OUT" "$ISO_WORK/boot/initramfs.cpio.gz"
 chmod 0644 "$ISO_WORK/boot/bzImage" "$ISO_WORK/boot/initramfs.cpio.gz"
 
 # GRUB config (branding + serial + kernel params)
-# Keep debugging/visibility params consistent across entries; avoid conflicting loglevel/quiet settings.
-LEAFOLE_KERNEL_CMDLINE="earlycon=uart,io,0x3f8,115200 console=tty0 console=ttyS0,115200n8 ignore_loglevel loglevel=8"
+# Default kernel cmdline (as requested): earlycon + tty0 + verbose logging.
+LEAFOLE_KERNEL_CMDLINE="earlycon=uart,io,0x3f8,115200 console=tty0 ignore_loglevel loglevel=8"
 cat > "$ISO_WORK/boot/grub/grub.cfg" <<GRUB
 set default=0
 set timeout=5
@@ -649,8 +649,10 @@ menuentry "LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME}) - verbose" {
     initrd /boot/initramfs.cpio.gz
 }
 
-menuentry "LeafoleOS ${LEAFOLE_VERSION} - shell (serial console)" {
+menuentry "LeafoleOS ${LEAFOLE_VERSION} - serial console" {
+    echo "Loading LeafoleOS kernel (serial)..."
     linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
+    echo "Loading LeafoleOS initramfs..."
     initrd /boot/initramfs.cpio.gz
 }
 GRUB

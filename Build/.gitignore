@@ -1,4 +1,4 @@
-# Generated build artifacts
+# Generated build artifacts (local only)
 /output/*
 !/output/.gitkeep
 /initramfs/*

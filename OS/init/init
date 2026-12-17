@@ -1,0 +1,206 @@
+#!/bin/sh
+# LeafoleOS init (PID 1)
+# Minimal userspace initializer for the LeafoleOS milestone 0.1 environment.
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+export TERM=linux
+
+# Load system configuration and branding helpers.
+[ -r /etc/leafole/leafole.conf ] && . /etc/leafole/leafole.conf
+[ -r /usr/share/leafole/banner.sh ] && . /usr/share/leafole/banner.sh
+
+# Fallbacks if branding helpers are missing (only if not provided by banner.sh).
+if ! command -v leafole_status >/dev/null 2>&1; then
+	leafole_status() { printf ' [%s] %s\n' "$1" "$2"; }
+fi
+if ! command -v leafole_banner >/dev/null 2>&1; then
+	leafole_banner() { printf 'LeafoleOS\n'; }
+fi
+if ! command -v leafole_info_line >/dev/null 2>&1; then
+	leafole_info_line() { printf 'Version: %s  Kernel: %s\n' "${LEAFOLE_VERSION:-unknown}" "$(uname -r 2>/dev/null)"; }
+fi
+
+emergency_shell() {
+	echo ""
+	echo "[FAIL] Critical initialization error: $1"
+	echo "Dropping to an emergency shell. Exit the shell to attempt a reboot."
+	if command -v /bin/sh >/dev/null 2>&1; then
+		/bin/sh
+	else
+		echo "[FAIL] No /bin/sh available. Sleeping."
+		sleep 999999
+	fi
+}
+
+mount_fs() {
+	_type="$1"
+	_src="$2"
+	_tgt="$3"
+	_opts="$4"
+
+	if [ ! -d "$_tgt" ]; then
+		mkdir -p "$_tgt" || return 1
+	fi
+
+	# Skip if already mounted.
+	if grep -qs " $_tgt " /proc/mounts 2>/dev/null; then
+		return 0
+	fi
+
+	if [ -n "$_opts" ]; then
+		mount -t "$_type" -o "$_opts" "$_src" "$_tgt" 2>/dev/null
+	else
+		mount -t "$_type" "$_src" "$_tgt" 2>/dev/null
+	fi
+}
+
+do_shutdown() {
+	_action="$1" # poweroff | reboot
+	echo ""
+	leafole_status wait "Stopping LeafoleOS ($_action)..."
+
+	# Kill remaining processes (best effort).
+	if command -v kill >/dev/null 2>&1; then
+		kill -TERM -1 2>/dev/null || true
+		sleep 1
+		kill -KILL -1 2>/dev/null || true
+	fi
+
+	# Sync and unmount.
+	sync 2>/dev/null || true
+
+	# Unmount non-critical filesystems (best effort, reverse order not critical here).
+	umount -a -r 2>/dev/null || true
+	sync 2>/dev/null || true
+
+	if [ "$_action" = "reboot" ]; then
+		leafole_status ok "Rebooting."
+		# Try several methods.
+		if command -v reboot >/dev/null 2>&1; then
+			reboot -f 2>/dev/null || true
+		fi
+		echo b > /proc/sysrq-trigger 2>/dev/null || true
+	else
+		leafole_status ok "Power off."
+		if command -v poweroff >/dev/null 2>&1; then
+			poweroff -f 2>/dev/null || true
+		fi
+		echo o > /proc/sysrq-trigger 2>/dev/null || true
+	fi
+
+	# If we get here, nothing worked.
+	echo "[FAIL] $_action request did not complete. You may power off manually."
+	sleep 999999
+}
+
+# --- Early mount of /proc so we can detect mount status ---
+mkdir -p /proc /sys /dev /run 2>/dev/null || true
+mount -t proc proc /proc 2>/dev/null || true
+
+# Clear screen for a clean boot.
+if command -v clear >/dev/null 2>&1; then
+	clear
+else
+	printf '\033c'
+fi
+
+leafole_banner
+leafole_info_line
+echo ""
+leafole_status wait "Starting LeafoleOS init (PID $$)..."
+
+# Mount essential pseudo-filesystems.
+if ! mount_fs proc proc /proc ""; then
+	emergency_shell "failed to mount /proc"
+fi
+leafole_status ok "Mounted /proc"
+
+if ! mount_fs sysfs sysfs /sys ""; then
+	leafole_status fail "Failed to mount /sys (continuing)"
+else
+	leafole_status ok "Mounted /sys"
+fi
+
+if ! mount_fs devtmpfs devtmpfs /dev ""; then
+	# Fallback: tmpfs + minimal device nodes if needed.
+	leafole_status wait "devtmpfs unavailable; falling back to tmpfs /dev"
+	if mount_fs tmpfs tmpfs /dev "mode=0755"; then
+		[ -c /dev/null ]    || mknod -m 666 /dev/null c 1 3 2>/dev/null || true
+		[ -c /dev/zero ]    || mknod -m 666 /dev/zero c 1 5 2>/dev/null || true
+		[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null || true
+		[ -c /dev/tty ]     || mknod -m 666 /dev/tty c 5 0 2>/dev/null || true
+		leafole_status ok "Mounted /dev (tmpfs fallback)"
+	else
+		leafole_status fail "Failed to mount /dev (continuing)"
+	fi
+else
+	leafole_status ok "Mounted /dev"
+fi
+
+if ! mount_fs tmpfs tmpfs /run "mode=0755"; then
+	leafole_status fail "Failed to mount /run (continuing)"
+else
+	leafole_status ok "Mounted /run"
+fi
+
+# Optional helpful mounts.
+mount_fs devpts devpts /dev/pts "gid=5,mode=620" 2>/dev/null && \
+	leafole_status ok "Mounted /dev/pts" || true
+mount_fs tmpfs tmpfs /tmp "mode=1777" 2>/dev/null || true
+
+# Basic system setup.
+mkdir -p /run/lock /var/log 2>/dev/null || true
+hostname "${LEAFOLE_NAME:-LeafoleOS}" 2>/dev/null || true
+
+# Seed mtab for tools that expect it.
+ln -sf /proc/mounts /etc/mtab 2>/dev/null || true
+
+# Make sure /root exists.
+mkdir -p /root 2>/dev/null || true
+
+# Record boot time.
+date '+%Y-%m-%d %H:%M:%S UTC' > /run/leafole.boot 2>/dev/null || true
+
+leafole_status ok "System initialization complete"
+echo ""
+echo "   Welcome to ${LEAFOLE_NAME:-LeafoleOS}."
+echo "   Type 'help' for available commands."
+echo ""
+
+# Launch the LeafoleOS shell as a supervised child.
+# If the shell exits, offer a controlled respawn or shutdown.
+SHELL_BIN="/usr/bin/leafole-shell"
+[ -x "$SHELL_BIN" ] || SHELL_BIN="/bin/sh"
+
+while true; do
+	if [ -x "$SHELL_BIN" ]; then
+		"$SHELL_BIN"
+		_rc=$?
+	else
+		echo "[FAIL] No shell found at $SHELL_BIN"
+		_rc=127
+	fi
+
+	echo ""
+	echo "Shell exited with status $_rc."
+
+	# If the shell wrote a shutdown request, honor it.
+	if [ -f /run/leafole.poweroff ]; then
+		rm -f /run/leafole.poweroff 2>/dev/null || true
+		do_shutdown poweroff
+	fi
+	if [ -f /run/leafole.reboot ]; then
+		rm -f /run/leafole.reboot 2>/dev/null || true
+		do_shutdown reboot
+	fi
+
+	echo "Press Enter to restart the shell, or type 'poweroff'/'reboot' then Enter."
+	printf "leafole-init> "
+	read -r _answer || { do_shutdown poweroff; }
+	case "$_answer" in
+		poweroff|off|halt) do_shutdown poweroff ;;
+		reboot)            do_shutdown reboot ;;
+		*)                 echo "Restarting shell..." ;;
+	esac
+done

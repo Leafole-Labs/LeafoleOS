@@ -1,0 +1,11 @@
+# Generated build artifacts
+/output/*
+!/output/.gitkeep
+/initramfs/*
+!/initramfs/.gitkeep
+/iso/*
+!/iso/.gitkeep
+!/iso/boot/
+!/iso/boot/grub/
+!/iso/boot/grub/grub.cfg
+/kernel-build/

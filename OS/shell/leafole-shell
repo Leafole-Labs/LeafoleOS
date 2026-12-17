@@ -1,0 +1,223 @@
+#!/bin/sh
+# LeafoleOS interactive shell (milestone 0.1)
+# A small, honest shell wrapper with built-ins and command execution.
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME="${HOME:-/root}"
+
+# Load config and branding (system paths first, then relative-to-script for dev).
+_script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd 2>/dev/null || echo "")"
+if [ -r /etc/leafole/leafole.conf ]; then
+	. /etc/leafole/leafole.conf
+elif [ -n "$_script_dir" ] && [ -r "$_script_dir/../config/leafole.conf" ]; then
+	. "$_script_dir/../config/leafole.conf"
+fi
+if [ -r /usr/share/leafole/banner.sh ]; then
+	. /usr/share/leafole/banner.sh
+elif [ -n "$_script_dir" ] && [ -r "$_script_dir/../interface/banner.sh" ]; then
+	. "$_script_dir/../interface/banner.sh"
+fi
+
+LEAFOLE_NAME="${LEAFOLE_NAME:-LeafoleOS}"
+LEAFOLE_VERSION="${LEAFOLE_VERSION:-unknown}"
+LEAFOLE_CODENAME="${LEAFOLE_CODENAME:-}"
+HISTFILE="${LEAFOLE_SHELL_HISTORY:-/run/leafole_history}"
+HISTSIZE="${LEAFOLE_SHELL_HISTSIZE:-200}"
+
+# Color helpers (only on a terminal).
+if [ -t 1 ]; then
+	C_GREEN="$(printf '\033[1;32m')"
+	C_CYAN="$(printf '\033[1;36m')"
+	C_DIM="$(printf '\033[2m')"
+	C_RESET="$(printf '\033[0m')"
+else
+	C_GREEN=""; C_CYAN=""; C_DIM=""; C_RESET=""
+fi
+
+show_help() {
+	cat <<'EOF'
+LeafoleOS shell - available commands
+
+Built-in commands:
+  help              Show this help
+  clear             Clear the screen
+  version           Show LeafoleOS version information
+  uname [args]      Show system information (passes through to uname)
+  sysinfo           Show a short system summary
+  history           Show command history
+  cd [dir]          Change current directory
+  pwd               Print current directory
+  echo [text]       Print text
+  ls [args]         List files (system command)
+  cat [file]        Show file contents (system command)
+  ps [args]         List processes (system command)
+  dmesg [args]      Show kernel messages (system command)
+  reboot            Reboot the system
+  poweroff          Power off the system
+  exit              Exit the shell (returns to init)
+
+Any other command is executed from the system PATH.
+EOF
+}
+
+show_version() {
+	echo "${LEAFOLE_NAME} ${LEAFOLE_VERSION}${LEAFOLE_CODENAME:+ (${LEAFOLE_CODENAME})}"
+	echo "An independent Linux distribution by Leafole Labs."
+	echo "Home: ${LEAFOLE_HOME:-https://github.com/leafolelabs/LeafoleOS}"
+}
+
+show_sysinfo() {
+	_kver="$(uname -r 2>/dev/null || echo unknown)"
+	_arch="$(uname -m 2>/dev/null || echo unknown)"
+	_host="$(hostname 2>/dev/null || echo leafoleos)"
+	_uptime=""
+	if [ -r /proc/uptime ]; then
+		_uptime_s="$(cut -d. -f1 /proc/uptime)"
+		_uptime_m=$(( _uptime_s / 60 ))
+		_uptime_h=$(( _uptime_m / 60 ))
+		_uptime="${_uptime_h}h $((_uptime_m % 60))m"
+	fi
+	_mem=""
+	if [ -r /proc/meminfo ]; then
+		_mem_total="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+		_mem_free="$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"
+		[ -n "$_mem_total" ] && _mem="${_mem_free:-?} MiB free / ${_mem_total} MiB total"
+	fi
+	echo "${LEAFOLE_NAME} ${LEAFOLE_VERSION}"
+	echo "  Kernel:   ${_kver}"
+	echo "  Arch:     ${_arch}"
+	echo "  Host:     ${_host}"
+	[ -n "$_uptime" ] && echo "  Uptime:   ${_uptime}"
+	[ -n "$_mem" ] && echo "  Memory:   ${_mem}"
+	echo "  Init:     /init (LeafoleOS)"
+}
+
+add_history() {
+	_line="$1"
+	[ -z "$_line" ] && return 0
+	# Avoid duplicating the last entry.
+	if [ -r "$HISTFILE" ]; then
+		_last="$(tail -n 1 "$HISTFILE" 2>/dev/null || true)"
+		[ "$_last" = "$_line" ] && return 0
+	fi
+	printf '%s\n' "$_line" >> "$HISTFILE" 2>/dev/null || true
+	# Trim history to HISTSIZE.
+	if [ -f "$HISTFILE" ]; then
+		_count="$(wc -l < "$HISTFILE" 2>/dev/null || echo 0)"
+		if [ "$_count" -gt "$HISTSIZE" ] 2>/dev/null; then
+			_tmp="${HISTFILE}.tmp"
+			tail -n "$HISTSIZE" "$HISTFILE" > "$_tmp" 2>/dev/null && mv "$_tmp" "$HISTFILE" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+		fi
+	fi
+}
+
+show_history() {
+	if [ ! -r "$HISTFILE" ]; then
+		echo "(no history)"
+		return 0
+	fi
+	_n=1
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		printf '%4d  %s\n' "$_n" "$_line"
+		_n=$((_n + 1))
+	done < "$HISTFILE"
+}
+
+# Trap Ctrl-C so it doesn't kill the shell itself.
+trap '' INT
+
+# Ensure history file location exists and is writable; fall back if not.
+_hist_dir="$(dirname "$HISTFILE")"
+mkdir -p "$_hist_dir" 2>/dev/null || true
+if ! ( : >> "$HISTFILE" ) 2>/dev/null; then
+	HISTFILE="${HOME:-/tmp}/.leafole_history"
+	mkdir -p "$(dirname "$HISTFILE")" 2>/dev/null || true
+fi
+
+echo "Type 'help' for a list of commands."
+
+while true; do
+	# Prompt: leafoleos:/path$
+	_cwd="$(pwd 2>/dev/null || echo /)"
+	printf '%sleafoleos%s:%s%s%s$ ' "$C_GREEN" "$C_RESET" "$C_CYAN" "$_cwd" "$C_RESET"
+
+	# Read a line. EOF exits the shell.
+	if ! IFS= read -r _cmdline; then
+		echo ""
+		break
+	fi
+
+	# Trim leading/trailing whitespace (simple).
+	# shellcheck disable=SC2086
+	set -- $_cmdline
+	_cmd="$1"
+	[ -z "$_cmd" ] && continue
+
+	add_history "$_cmdline"
+
+	case "$_cmd" in
+		help)
+			show_help
+			;;
+		clear)
+			if command -v clear >/dev/null 2>&1; then
+				clear
+			else
+				printf '\033c'
+			fi
+			;;
+		version)
+			show_version
+			;;
+		uname)
+			shift
+			command uname "$@"
+			;;
+		sysinfo)
+			show_sysinfo
+			;;
+		history)
+			show_history
+			;;
+		cd)
+			shift
+			_target="${1:-$HOME}"
+			if ! cd -- "$_target" 2>/dev/null; then
+				echo "cd: $_target: No such file or directory"
+			fi
+			;;
+		pwd)
+			pwd
+			;;
+		exit|logout)
+			echo "Exiting LeafoleOS shell."
+			break
+			;;
+		reboot)
+			echo "Requesting system reboot..."
+			: > /run/leafole.reboot 2>/dev/null || true
+			break
+			;;
+		poweroff|shutdown|halt)
+			echo "Requesting system power off..."
+			: > /run/leafole.poweroff 2>/dev/null || true
+			break
+			;;
+		# Common commands: run directly for predictable behavior.
+		echo)
+			shift
+			echo "$@"
+			;;
+		*)
+			# Execute via PATH.
+			if command -v "$_cmd" >/dev/null 2>&1; then
+				shift
+				"$_cmd" "$@"
+			else
+				echo "leafole: $_cmd: command not found"
+			fi
+			;;
+	esac
+done
+
+exit 0

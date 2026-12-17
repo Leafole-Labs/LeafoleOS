@@ -1,0 +1,740 @@
+#!/usr/bin/env bash
+# LeafoleOS build script (Milestone 0.2: First Boot ISO)
+# Builds kernel (if needed), initramfs, GRUB-staged ISO tree, and a bootable x86_64 ISO.
+#
+# Usage:
+#   ./Build/build.sh [options]
+#
+# Options:
+#   --help                   Show this help
+#   --jobs N                 Parallel jobs for kernel build (default: nproc)
+#   --kernel-config PATH     Use an existing kernel .config (copied; existing .config backed up)
+#   --kernel-defconfig NAME  Use a kernel defconfig when no .config exists (default: defconfig)
+#   --skip-kernel            Do not build kernel; require an existing kernel image
+#   --rebuild-initramfs      Rebuild initramfs/ISO staging only (implies --skip-kernel)
+#   --output-dir PATH        Output directory (default: Build/output)
+#   --iso-name NAME          ISO filename (default: leafoleos-<version>-x86_64.iso)
+#
+# Environment:
+#   LEAFOLE_KERNEL_SRC         Override kernel source path (default: Kernel/linux or Kernel)
+#   LEAFOLE_BUSYBOX            Path to a static busybox binary (recommended)
+#   LEAFOLE_ALLOW_HOST_FALLBACK=1  Allow non-portable host-binary initramfs fallback (debug only)
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# Prefer Kernel/linux (requested layout) but support Kernel/ as present in this repo.
+if [ -d "$PROJECT_ROOT/Kernel/linux" ] && [ -f "$PROJECT_ROOT/Kernel/linux/Makefile" ]; then
+	KERNEL_SRC_DEFAULT="$PROJECT_ROOT/Kernel/linux"
+else
+	KERNEL_SRC_DEFAULT="$PROJECT_ROOT/Kernel"
+fi
+
+OS_DIR="$PROJECT_ROOT/OS"
+BUILD_DIR="$PROJECT_ROOT/Build"
+INITRAMFS_WORK="$BUILD_DIR/initramfs"
+ISO_DIR="$BUILD_DIR/iso"
+OUTPUT_DIR="$BUILD_DIR/output"
+CONFIG_FILE="$OS_DIR/config/leafole.conf"
+
+KERNEL_CONFIG=""
+KERNEL_DEFCONFIG="defconfig"
+JOBS=""
+SKIP_KERNEL=0
+REBUILD_INITRAMFS=0
+ISO_NAME=""
+BUSYBOX_BIN="${LEAFOLE_BUSYBOX:-}"
+
+log()  { printf '[leafole-build] %s\n' "$*"; }
+ok()   { printf '[leafole-build] [OK] %s\n' "$*"; }
+warn() { printf '[leafole-build] [WARN] %s\n' "$*" >&2; }
+err()  { printf '[leafole-build] [ERROR] %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+usage() {
+	sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+need_cmd() { command -v "$1" >/dev/null 2>&1; }
+
+have_cmd() {
+	local c="$1"
+	need_cmd "$c"
+}
+
+# ---------- args ----------
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--help|-h) usage; exit 0 ;;
+		--kernel-config)
+			[ $# -ge 2 ] || die "--kernel-config requires a path"
+			KERNEL_CONFIG="$2"; shift 2 ;;
+		--kernel-defconfig)
+			[ $# -ge 2 ] || die "--kernel-defconfig requires a name"
+			KERNEL_DEFCONFIG="$2"; shift 2 ;;
+		--jobs)
+			[ $# -ge 2 ] || die "--jobs requires a number"
+			JOBS="$2"; shift 2 ;;
+		--skip-kernel)
+			SKIP_KERNEL=1; shift ;;
+		--rebuild-initramfs)
+			REBUILD_INITRAMFS=1; SKIP_KERNEL=1; shift ;;
+		--output-dir)
+			[ $# -ge 2 ] || die "--output-dir requires a path"
+			OUTPUT_DIR="$2"; shift 2 ;;
+		--iso-name)
+			[ $# -ge 2 ] || die "--iso-name requires a name"
+			ISO_NAME="$2"; shift 2 ;;
+		*)
+			die "Unknown argument: $1 (use --help)" ;;
+	esac
+done
+
+KERNEL_SRC="${LEAFOLE_KERNEL_SRC:-$KERNEL_SRC_DEFAULT}"
+
+# ---------- load version ----------
+LEAFOLE_VERSION="0.2.0"
+LEAFOLE_CODENAME="First Boot ISO"
+if [ -f "$CONFIG_FILE" ]; then
+	# shellcheck disable=SC1090
+	. "$CONFIG_FILE"
+fi
+[ -n "$ISO_NAME" ] || ISO_NAME="leafoleos-${LEAFOLE_VERSION}-x86_64.iso"
+
+# ---------- environment / deps ----------
+log "LeafoleOS build starting (Milestone 0.2)"
+log "Project root: $PROJECT_ROOT"
+log "Kernel source: $KERNEL_SRC"
+log "Output dir:    $OUTPUT_DIR"
+log "ISO name:      $ISO_NAME"
+
+if grep -qi microsoft /proc/version 2>/dev/null; then
+	warn "Running under WSL. Building artifacts may work, but boot testing should be done on a Linux host or with QEMU on Windows. (Boot tests are not performed by this script.)"
+fi
+
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+case "$HOST_ARCH" in
+	x86_64|amd64) TARGET_ARCH="x86_64" ;;
+	*)
+		warn "Host arch is '$HOST_ARCH'. This milestone targets x86_64 ISO output; cross-builds may require extra toolchain/config."
+		TARGET_ARCH="x86_64"
+		;;
+esac
+
+MISSING_INITRAMFS=()
+MISSING_KERNEL=()
+MISSING_ISO=()
+
+for cmd in bash find mkdir cp ln chmod cat readlink sed awk grep sort tr date du stat file; do
+	need_cmd "$cmd" || MISSING_INITRAMFS+=("$cmd")
+done
+
+CPIO_BIN=""
+if need_cmd cpio; then CPIO_BIN="cpio";
+elif need_cmd bsdcpio; then CPIO_BIN="bsdcpio";
+elif need_cmd python3; then CPIO_BIN="python3-cpio";
+else MISSING_INITRAMFS+=("cpio (or bsdcpio, or python3 fallback)"); fi
+
+COMPRESS_BIN=""
+COMPRESS_EXT=""
+if need_cmd gzip; then COMPRESS_BIN="gzip"; COMPRESS_EXT="gz";
+elif need_cmd xz; then COMPRESS_BIN="xz"; COMPRESS_EXT="xz";
+else MISSING_INITRAMFS+=("gzip (or xz-utils)"); fi
+
+# BusyBox (required for portable boot image)
+ALLOW_HOST_FALLBACK="${LEAFOLE_ALLOW_HOST_FALLBACK:-0}"
+if [ -z "$BUSYBOX_BIN" ] && need_cmd busybox; then
+	BUSYBOX_BIN="$(command -v busybox)"
+fi
+if [ -z "$BUSYBOX_BIN" ]; then
+	for cand in /bin/busybox /usr/bin/busybox /usr/lib/initramfs-tools/bin/busybox /usr/lib/klibc/bin/busybox; do
+		if [ -x "$cand" ]; then BUSYBOX_BIN="$cand"; break; fi
+	done
+fi
+if [ -n "$BUSYBOX_BIN" ]; then
+	log "Using busybox: $BUSYBOX_BIN"
+else
+	if [ "$ALLOW_HOST_FALLBACK" = "1" ] && need_cmd sh; then
+		warn "No busybox found. Falling back to host binaries because LEAFOLE_ALLOW_HOST_FALLBACK=1 (initramfs may be unbootable)."
+	else
+		MISSING_INITRAMFS+=("busybox-static (or set LEAFOLE_BUSYBOX=/path/to/busybox)")
+	fi
+fi
+
+# Kernel build deps (checked when we may build)
+for cmd in make gcc ld bc flex bison perl; do
+	need_cmd "$cmd" || MISSING_KERNEL+=("$cmd")
+done
+# pkg-config / headers are harder to detect portably; report common Debian packages.
+# libelf/libssl/ncurses/dwarves checks are best-effort.
+if ! need_cmd pkg-config; then
+	: # not fatal by itself
+fi
+# Check for common header presence (best-effort)
+if [ ! -e /usr/include/elf.h ] && [ ! -e /usr/local/include/elf.h ]; then
+	MISSING_KERNEL+=("libelf-dev (elf.h not found)")
+fi
+if [ ! -e /usr/include/openssl/ssl.h ] && [ ! -e /usr/local/include/openssl/ssl.h ]; then
+	MISSING_KERNEL+=("libssl-dev (openssl headers not found)")
+fi
+if [ ! -e /usr/include/ncurses.h ] && [ ! -e /usr/include/ncurses/ncurses.h ]; then
+	# not required for non-menuconfig builds, but requested by milestone; warn as missing dep
+	MISSING_KERNEL+=("libncurses-dev (ncurses headers not found)")
+fi
+if ! need_cmd pahole && ! need_cmd dwarves; then
+	# pahole comes from dwarves; kernel build may require it depending on config
+	MISSING_KERNEL+=("dwarves/pahole (recommended/required by some kernel configs)")
+fi
+
+# ISO deps (accept common names and explicit path overrides)
+GRUB_MKRESCUE="${LEAFOLE_GRUB_MKRESCUE:-}"
+if [ -n "$GRUB_MKRESCUE" ]; then
+	if [ ! -x "$GRUB_MKRESCUE" ]; then
+		MISSING_ISO+=("grub-mkrescue (LEAFOLE_GRUB_MKRESCUE is set but not executable: $GRUB_MKRESCUE)")
+		GRUB_MKRESCUE=""
+	fi
+else
+	for cmd in grub-mkrescue grub2-mkrescue; do
+		if need_cmd "$cmd"; then GRUB_MKRESCUE="$(command -v "$cmd")"; break; fi
+	done
+fi
+[ -n "$GRUB_MKRESCUE" ] || MISSING_ISO+=("grub-mkrescue (or grub2-mkrescue; from grub-common/grub-pc-bin)")
+
+XORRISO="${LEAFOLE_XORRISO:-}"
+if [ -n "$XORRISO" ]; then
+	if [ ! -x "$XORRISO" ]; then
+		MISSING_ISO+=("xorriso (LEAFOLE_XORRISO is set but not executable: $XORRISO)")
+		XORRISO=""
+	fi
+else
+	for cmd in xorriso xorrisofs; do
+		if need_cmd "$cmd"; then XORRISO="$(command -v "$cmd")"; break; fi
+	done
+fi
+[ -n "$XORRISO" ] || MISSING_ISO+=("xorriso")
+
+if ! need_cmd mtools && ! need_cmd mformat; then
+	MISSING_ISO+=("mtools")
+fi
+
+# grub-pc-bin provides i386-pc BIOS modules used by grub-mkrescue for BIOS-bootable ISO
+GRUB_PC_DIR=""
+for d in /usr/lib/grub/i386-pc /usr/share/grub/i386-pc /usr/local/lib/grub/i386-pc; do
+	if [ -d "$d" ]; then GRUB_PC_DIR="$d"; break; fi
+done
+if [ -z "$GRUB_PC_DIR" ]; then
+	MISSING_ISO+=("grub-pc-bin (grub i386-pc modules not found)")
+fi
+
+print_missing() {
+	local title="$1"; shift
+	local arr=("$@")
+	if [ ${#arr[@]} -gt 0 ]; then
+		err "$title"
+		for m in "${arr[@]}"; do err "  - $m"; done
+		return 1
+	fi
+	return 0
+}
+
+DEPS_OK=1
+print_missing "Missing required tools for initramfs assembly:" "${MISSING_INITRAMFS[@]}" || DEPS_OK=0
+print_missing "Missing required tools for ISO generation:" "${MISSING_ISO[@]}" || DEPS_OK=0
+
+# Kernel deps are only fatal if we need to build kernel
+if [ "$SKIP_KERNEL" -eq 0 ]; then
+	# Only complain now if no existing kernel image; but we don't know yet. Check image first.
+	:
+fi
+
+if [ "$DEPS_OK" -ne 1 ]; then
+	err ""
+	err "Debian/Ubuntu install (Milestone 0.2):"
+	err "  sudo apt-get update"
+	err "  sudo apt-get install build-essential bc flex bison libelf-dev libssl-dev libncurses-dev dwarves \\"
+	err "    busybox-static cpio gzip xz-utils grub-pc-bin grub-common xorriso mtools"
+	err ""
+	err "No packages were installed and no host system changes were made by this script."
+	exit 2
+fi
+
+# ---------- resolve kernel image / build decision ----------
+[ -d "$KERNEL_SRC" ] || die "Kernel source not found at: $KERNEL_SRC (set LEAFOLE_KERNEL_SRC to override)"
+[ -f "$KERNEL_SRC/Makefile" ] || die "Kernel source does not look valid (missing Makefile): $KERNEL_SRC"
+
+KERNEL_BUILD_DIR="$BUILD_DIR/kernel-build"
+BZIMAGE_REL="arch/x86/boot/bzImage"
+
+find_kernel_image() {
+	local candidates=(
+		"$KERNEL_BUILD_DIR/$BZIMAGE_REL"
+		"$KERNEL_SRC/$BZIMAGE_REL"
+		"$KERNEL_SRC/arch/x86/boot/bzImage"
+	)
+	for c in "${candidates[@]}"; do
+		if [ -n "$c" ] && [ -f "$c" ]; then
+			printf '%s\n' "$c"
+			return 0
+		fi
+	done
+	return 1
+}
+
+EXISTING_KERNEL="$(find_kernel_image || true)"
+
+if [ "$SKIP_KERNEL" -eq 0 ]; then
+	if [ -n "$EXISTING_KERNEL" ]; then
+		ok "Found existing kernel image: $EXISTING_KERNEL"
+		log "Skipping kernel build (use --skip-kernel explicitly or remove/build as needed)."
+	else
+		log "No existing kernel image found. Kernel build is required."
+		if [ ${#MISSING_KERNEL[@]} -gt 0 ]; then
+			print_missing "Cannot build kernel: missing required tools/libs:" "${MISSING_KERNEL[@]}" || true
+			err ""
+			err "Debian/Ubuntu install:"
+			err "  sudo apt-get install build-essential bc flex bison libelf-dev libssl-dev libncurses-dev dwarves"
+			err "Or provide a prebuilt kernel image at: $KERNEL_SRC/$BZIMAGE_REL"
+			err "Or re-run with --skip-kernel once a kernel image exists."
+			exit 3
+		fi
+	fi
+else
+	log "Skipping kernel build (--skip-kernel / --rebuild-initramfs)."
+	if [ -z "$EXISTING_KERNEL" ]; then
+		warn "No existing kernel image found. ISO can still be assembled only if a kernel image is supplied later; this build will fail before ISO generation."
+	fi
+fi
+
+# ---------- stage 1-4: kernel config/build ----------
+if [ "$SKIP_KERNEL" -eq 0 ] && [ -z "$EXISTING_KERNEL" ]; then
+	if [ -z "$JOBS" ]; then
+		if need_cmd nproc; then JOBS="$(nproc)"; else JOBS=2; fi
+	fi
+
+	mkdir -p "$KERNEL_BUILD_DIR"
+	log "Kernel build dir: $KERNEL_BUILD_DIR (keeps kernel source clean)"
+
+	# Preserve any existing .config in build dir.
+	if [ -n "$KERNEL_CONFIG" ]; then
+		[ -f "$KERNEL_CONFIG" ] || die "Kernel config not found: $KERNEL_CONFIG"
+		if [ -f "$KERNEL_BUILD_DIR/.config" ]; then
+			cp -f "$KERNEL_BUILD_DIR/.config" "$KERNEL_BUILD_DIR/.config.leafole.bak"
+			warn "Backed up existing $KERNEL_BUILD_DIR/.config to .config.leafole.bak"
+		fi
+		cp -f "$KERNEL_CONFIG" "$KERNEL_BUILD_DIR/.config"
+		ok "Copied kernel config from $KERNEL_CONFIG"
+		( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" olddefconfig ) || die "make olddefconfig failed"
+	elif [ -f "$KERNEL_BUILD_DIR/.config" ]; then
+		ok "Using existing kernel build config: $KERNEL_BUILD_DIR/.config"
+		( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" olddefconfig ) || die "make olddefconfig failed"
+	else
+		log "No .config found; generating '$KERNEL_DEFCONFIG' (O=$KERNEL_BUILD_DIR)..."
+		( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" "$KERNEL_DEFCONFIG" ) || die "make $KERNEL_DEFCONFIG failed"
+	fi
+
+	# Ensure required options for initramfs + serial console boot (best-effort).
+	CONFIG_TOOL="$KERNEL_SRC/scripts/config"
+	if [ -x "$CONFIG_TOOL" ]; then
+		log "Enforcing required kernel options for initramfs/serial boot..."
+		(
+			cd "$KERNEL_SRC"
+			"$CONFIG_TOOL" --file "$KERNEL_BUILD_DIR/.config" \
+				-e 64BIT -e X86_64 \
+				-e BLK_DEV_INITRD -e RD_GZIP \
+				-e PROC_FS -e SYSFS -e TMPFS -e DEVTMPFS \
+				-e PRINTK -e EARLY_PRINTK \
+				-e TTY -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
+				-e BINFMT_ELF -e BINFMT_SCRIPT \
+				-e UNIX -e NET \
+				-e PCI -e ACPI \
+				-e VIRTIO -e VIRTIO_PCI -e VIRTIO_BLK -e VIRTIO_CONSOLE \
+				-e ISO9660_FS \
+				-e CMDLINE_BOOL 2>/dev/null || true
+			# Ensure no initramfs source is baked in.
+			"$CONFIG_TOOL" --file "$KERNEL_BUILD_DIR/.config" --set-str INITRAMFS_SOURCE "" 2>/dev/null || true
+		)
+		( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" olddefconfig ) >/dev/null || die "make olddefconfig failed after config enforcement"
+		ok "Kernel config prepared"
+	else
+		warn "scripts/config not found; skipping explicit option enforcement (defconfig/config will be used as-is)."
+	fi
+
+	log "Building kernel (jobs=$JOBS, target=bzImage)..."
+	( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" -j"$JOBS" bzImage ) || die "Kernel build failed (see output above for compiler/config errors)"
+	ok "Kernel build finished"
+
+	EXISTING_KERNEL="$(find_kernel_image || true)"
+	[ -n "$EXISTING_KERNEL" ] || die "Kernel build completed but no bzImage was found."
+fi
+
+[ -n "$EXISTING_KERNEL" ] && [ -f "$EXISTING_KERNEL" ] || die "No kernel image available. Provide/build a kernel or place bzImage at $KERNEL_SRC/$BZIMAGE_REL."
+ok "Using kernel image: $EXISTING_KERNEL"
+
+
+pack_initramfs() {
+	# Emits cpio newc archive to stdout from current directory.
+	if [ "$CPIO_BIN" = "cpio" ]; then
+		find . -print0 | cpio --null -o --format=newc 2>/dev/null
+	elif [ "$CPIO_BIN" = "bsdcpio" ]; then
+		find . -print0 | bsdcpio --null -o --format=newc 2>/dev/null
+	elif [ "$CPIO_BIN" = "python3-cpio" ]; then
+		python3 - <<'PYCPIO'
+import os, sys, stat
+def pad4(n): return (4 - (n % 4)) % 4
+def cpio_newc(files):
+    out = bytearray()
+    ino = 1
+    for path in files:
+        st = os.lstat(path)
+        name = path.encode('utf-8') + b'\x00'
+        if stat.S_ISLNK(st.st_mode):
+            data = os.readlink(path).encode('utf-8')
+        elif stat.S_ISREG(st.st_mode):
+            with open(path,'rb') as f: data = f.read()
+        else:
+            data = b''
+        hdr = "070701{ino:08x}{mode:08x}{uid:08x}{gid:08x}{nlink:08x}{mtime:08x}{filesize:08x}{devmajor:08x}{devminor:08x}{rdevmajor:08x}{rdevminor:08x}{namesize:08x}{check:08x}".format(
+            ino=ino%0xFFFFFFFF, mode=st.st_mode, uid=st.st_uid, gid=st.st_gid,
+            nlink=st.st_nlink, mtime=int(st.st_mtime), filesize=len(data),
+            devmajor=0, devminor=0, rdevmajor=0, rdevminor=0, namesize=len(name), check=0
+        ).encode('ascii')
+        out += hdr + name + (b'\x00'*pad4(len(hdr)+len(name)))
+        out += data + (b'\x00'*pad4(len(data)))
+        ino += 1
+    # trailer
+    for path in ['TRAILER!!!']:
+        name = path.encode('utf-8') + b'\x00'
+        hdr = ("070701" + "00000000"*13).encode('ascii')
+        # fix namesize
+        hdr = ("070701" + ("00000000"*12) + format(len(name),'08x') + "00000000").encode('ascii')
+        out += hdr + name + (b'\x00'*pad4(len(hdr)+len(name)))
+    # pad to 512
+    out += b'\x00' * ((512 - (len(out) % 512)) % 512)
+    sys.stdout.buffer.write(out)
+
+files=[]
+for root,dirs,fnames in os.walk('.'):
+    dirs.sort(); fnames.sort()
+    files.append(root)
+    for d in dirs: files.append(os.path.join(root,d))
+    for f in fnames: files.append(os.path.join(root,f))
+# normalize and dedupe while preserving order
+seen=set(); norm=[]
+for p in files:
+    if p == '.': p='.'
+    if p not in seen:
+        seen.add(p); norm.append(p)
+cpio_newc(norm)
+PYCPIO
+	else
+		die "No supported cpio packer available"
+	fi
+}
+
+list_initramfs() {
+	# Reads compressed initramfs from $1 and prints member names.
+	local arc="$1"
+	if [ "$COMPRESS_BIN" = "gzip" ]; then
+		gzip -dc "$arc"
+	else
+		xz -dc "$arc"
+	fi | (
+		if need_cmd cpio; then
+			cpio -t 2>/dev/null
+		elif need_cmd bsdcpio; then
+			bsdcpio -it 2>/dev/null
+		elif need_cmd python3; then
+			python3 - <<'PYLIST'
+import sys
+data=sys.stdin.buffer.read()
+i=0; names=[]
+while i+110 <= len(data):
+    if data[i:i+6] not in (b'070701',b'070702'):
+        # try to align
+        j=data.find(b'070701', i+1)
+        if j==-1: break
+        i=j
+        continue
+    hdr=data[i:i+110]
+    namesize=int(hdr[94:102],16)
+    filesize=int(hdr[54:62],16)
+    name_start=i+110
+    name_end=name_start+namesize
+    name=data[name_start:name_end].rstrip(b'\x00').decode('utf-8','ignore')
+    if name == 'TRAILER!!!':
+        break
+    names.append(name)
+    # pad header+name to 4, then data padded to 4
+    def pad4(n): return (4 - (n % 4)) % 4
+    i = name_end + pad4(110+namesize)
+    i = i + filesize + pad4(filesize)
+for n in names:
+    print(n)
+PYLIST
+		else
+			return 1
+		fi
+	)
+}
+# ---------- stage 5-6: initramfs assembly + validation ----------
+log "Assembling initramfs..."
+
+INITRAMFS_WORK_ABS="$(cd -- "$(dirname -- "$INITRAMFS_WORK")" && pwd)/$(basename -- "$INITRAMFS_WORK")"
+case "$INITRAMFS_WORK_ABS" in
+	"$BUILD_DIR"/initramfs) ;;
+	*) die "Refusing to use unexpected initramfs work dir: $INITRAMFS_WORK_ABS" ;;
+esac
+
+mkdir -p "$INITRAMFS_WORK"
+find "$INITRAMFS_WORK" -mindepth 1 -maxdepth 1 ! -name '.gitkeep' -exec rm -rf -- {} +
+
+mkdir -p \
+	"$INITRAMFS_WORK/bin" "$INITRAMFS_WORK/sbin" \
+	"$INITRAMFS_WORK/etc/leafole" "$INITRAMFS_WORK/usr/bin" "$INITRAMFS_WORK/usr/sbin" \
+	"$INITRAMFS_WORK/usr/share/leafole" \
+	"$INITRAMFS_WORK/proc" "$INITRAMFS_WORK/sys" "$INITRAMFS_WORK/dev" \
+	"$INITRAMFS_WORK/run" "$INITRAMFS_WORK/tmp" "$INITRAMFS_WORK/root" "$INITRAMFS_WORK/var/log"
+chmod 1777 "$INITRAMFS_WORK/tmp"
+
+# Required LeafoleOS payload
+cp -f "$OS_DIR/init/init" "$INITRAMFS_WORK/init"
+cp -f "$OS_DIR/shell/leafole-shell" "$INITRAMFS_WORK/usr/bin/leafole-shell"
+cp -f "$OS_DIR/interface/banner.sh" "$INITRAMFS_WORK/usr/share/leafole/banner.sh"
+cp -f "$CONFIG_FILE" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
+chmod 0755 "$INITRAMFS_WORK/init" "$INITRAMFS_WORK/usr/bin/leafole-shell"
+chmod 0644 "$INITRAMFS_WORK/usr/share/leafole/banner.sh" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
+ln -sf /usr/bin/leafole-shell "$INITRAMFS_WORK/bin/leafole-shell"
+
+cat > "$INITRAMFS_WORK/etc/os-release" <<OSREL
+NAME="LeafoleOS"
+PRETTY_NAME="LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME})"
+ID=leafoleos
+VERSION_ID="${LEAFOLE_VERSION}"
+VERSION="${LEAFOLE_VERSION} (${LEAFOLE_CODENAME})"
+HOME_URL="https://github.com/leafolelabs/LeafoleOS"
+OSREL
+
+cat > "$INITRAMFS_WORK/etc/passwd" <<'PASSWD'
+root:x:0:0:LeafoleOS root:/root:/usr/bin/leafole-shell
+PASSWD
+cat > "$INITRAMFS_WORK/etc/group" <<'GROUP'
+root:x:0:
+tty:x:5:
+GROUP
+printf 'leafoleos\n' > "$INITRAMFS_WORK/etc/hostname"
+
+install_busybox() {
+	local bb="$1"
+	[ -x "$bb" ] || die "BusyBox binary is not executable: $bb"
+	cp -f "$bb" "$INITRAMFS_WORK/bin/busybox"
+	chmod 0755 "$INITRAMFS_WORK/bin/busybox"
+
+	local applets=""
+	if "$bb" --list > /tmp/leafole-bb-list.$$ 2>/dev/null; then
+		applets="$(tr '\n' ' ' < /tmp/leafole-bb-list.$$)"
+		rm -f /tmp/leafole-bb-list.$$
+	fi
+	if [ -z "$applets" ]; then
+		applets="sh ash ls cat echo cp mv rm mkdir rmdir ln pwd mount umount dmesg ps kill uname hostname clear reboot poweroff halt sync sleep grep sed awk head tail less more vi date find du df free id whoami env printf test [ true false switch_root"
+	fi
+	for app in $applets; do
+		[ "$app" = "init" ] && continue
+		[ -e "$INITRAMFS_WORK/bin/$app" ] || ln -sf busybox "$INITRAMFS_WORK/bin/$app"
+	done
+	[ -e "$INITRAMFS_WORK/bin/sh" ] || ln -sf busybox "$INITRAMFS_WORK/bin/sh"
+}
+
+install_host_fallback() {
+	warn "Packaging host shell/utilities as fallback (non-portable)."
+	local shbin=""
+	for bin in /bin/sh /usr/bin/sh /bin/dash /bin/bash; do
+		if [ -x "$bin" ]; then shbin="$bin"; break; fi
+	done
+	[ -n "$shbin" ] || die "No usable host shell found for fallback."
+	cp -f "$shbin" "$INITRAMFS_WORK/bin/sh"
+	chmod 0755 "$INITRAMFS_WORK/bin/sh"
+	for cmd in mount umount mkdir ls cat echo cp mv rm ln pwd uname hostname clear reboot poweroff halt sync sleep ps dmesg grep sed awk head tail date find chmod kill; do
+		local p
+		p="$(command -v "$cmd" 2>/dev/null || true)"
+		[ -n "$p" ] && [ -x "$p" ] && [ ! -e "$INITRAMFS_WORK/bin/$cmd" ] && cp -f "$p" "$INITRAMFS_WORK/bin/$cmd" 2>/dev/null || true
+	done
+}
+
+if [ -n "$BUSYBOX_BIN" ] && [ -x "$BUSYBOX_BIN" ]; then
+	install_busybox "$BUSYBOX_BIN"
+	ok "Installed busybox: $BUSYBOX_BIN"
+else
+	[ "${LEAFOLE_ALLOW_HOST_FALLBACK:-0}" = "1" ] || die "No busybox available and host fallback not allowed."
+	install_host_fallback
+fi
+
+# Validate required executables exist in initramfs.
+REQUIRED_CMDS=(sh mount umount uname hostname cat ls ps dmesg clear reboot poweroff)
+for cmd in "${REQUIRED_CMDS[@]}"; do
+	if [ ! -x "$INITRAMFS_WORK/bin/$cmd" ] && [ ! -L "$INITRAMFS_WORK/bin/$cmd" ] && [ ! -x "$INITRAMFS_WORK/usr/bin/$cmd" ]; then
+		# last-chance copy from host only for fallback mode
+		if [ "${LEAFOLE_ALLOW_HOST_FALLBACK:-0}" = "1" ] && command -v "$cmd" >/dev/null 2>&1; then
+			cp -f "$(command -v "$cmd")" "$INITRAMFS_WORK/bin/$cmd" 2>/dev/null || true
+		fi
+	fi
+	[ -x "$INITRAMFS_WORK/bin/$cmd" ] || [ -L "$INITRAMFS_WORK/bin/$cmd" ] || [ -x "$INITRAMFS_WORK/usr/bin/$cmd" ] || die "Required command missing from initramfs: $cmd"
+done
+[ -x "$INITRAMFS_WORK/init" ] || die "Initramfs /init is not executable"
+[ -x "$INITRAMFS_WORK/usr/bin/leafole-shell" ] || die "LeafoleOS shell is not executable"
+ok "Initramfs payload validated (required executables present)"
+
+mkdir -p "$OUTPUT_DIR"
+INITRAMFS_OUT="$OUTPUT_DIR/leafoleos-initramfs.cpio.${COMPRESS_EXT}"
+log "Packing initramfs -> $INITRAMFS_OUT"
+(
+	cd "$INITRAMFS_WORK"
+	pack_initramfs
+) | "$COMPRESS_BIN" -9 > "$INITRAMFS_OUT"
+[ -s "$INITRAMFS_OUT" ] || die "Initramfs archive is empty: $INITRAMFS_OUT"
+ok "Initramfs created: $INITRAMFS_OUT ($(du -h "$INITRAMFS_OUT" | awk '{print $1}'))"
+
+# Validate archive contents before proceeding.
+LIST_FILE="/tmp/leafole-initramfs-list.$$"
+list_initramfs "$INITRAMFS_OUT" > "$LIST_FILE" 2>/dev/null || true
+grep -Eq '(^\./init$|^init$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: /init missing from archive"; }
+grep -Eq '(^\./usr/bin/leafole-shell$|^usr/bin/leafole-shell$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: leafole-shell missing"; }
+grep -Eq '(^\./etc/leafole/leafole.conf$|^etc/leafole/leafole.conf$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: config missing"; }
+grep -Eq '(^\./bin/sh$|^bin/sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: /bin/sh missing"; }
+rm -f "$LIST_FILE"
+ok "Initramfs archive contents validated"
+
+# ---------- stage 7-9: ISO staging + generation + validation ----------
+log "Staging ISO tree..."
+
+ISO_WORK="$ISO_DIR"
+mkdir -p "$ISO_WORK/boot/grub"
+# safe cleanup only inside Build/iso
+find "$ISO_WORK" -mindepth 1 -maxdepth 1 ! -name '.gitkeep' -exec rm -rf -- {} +
+mkdir -p "$ISO_WORK/boot/grub"
+
+KERNEL_OUT="$OUTPUT_DIR/bzImage"
+cp -f "$EXISTING_KERNEL" "$KERNEL_OUT"
+chmod 0644 "$KERNEL_OUT"
+ok "Kernel artifact staged: $KERNEL_OUT ($(du -h "$KERNEL_OUT" | awk '{print $1}'))"
+
+cp -f "$KERNEL_OUT" "$ISO_WORK/boot/bzImage"
+cp -f "$INITRAMFS_OUT" "$ISO_WORK/boot/initramfs.cpio.gz"
+chmod 0644 "$ISO_WORK/boot/bzImage" "$ISO_WORK/boot/initramfs.cpio.gz"
+
+# GRUB config (branding + serial + kernel params)
+# Keep debugging/visibility params consistent across entries; avoid conflicting loglevel/quiet settings.
+LEAFOLE_KERNEL_CMDLINE="earlycon=uart,io,0x3f8,115200 console=tty0 console=ttyS0,115200n8 ignore_loglevel loglevel=8"
+cat > "$ISO_WORK/boot/grub/grub.cfg" <<GRUB
+set default=0
+set timeout=5
+
+# Serial console support (headless / QEMU -nographic).
+serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
+terminal_input console serial
+terminal_output console serial
+
+menuentry "LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME})" {
+    echo "Loading LeafoleOS kernel..."
+    linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
+    echo "Loading LeafoleOS initramfs..."
+    initrd /boot/initramfs.cpio.gz
+}
+
+menuentry "LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME}) - verbose" {
+    echo "Loading LeafoleOS kernel (verbose)..."
+    linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
+    echo "Loading LeafoleOS initramfs..."
+    initrd /boot/initramfs.cpio.gz
+}
+
+menuentry "LeafoleOS ${LEAFOLE_VERSION} - shell (serial console)" {
+    linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
+    initrd /boot/initramfs.cpio.gz
+}
+GRUB
+ok "GRUB config written: $ISO_WORK/boot/grub/grub.cfg"
+
+# Validate staging.
+[ -s "$ISO_WORK/boot/bzImage" ] || die "ISO staging missing kernel image"
+[ -s "$ISO_WORK/boot/initramfs.cpio.gz" ] || die "ISO staging missing initramfs"
+[ -s "$ISO_WORK/boot/grub/grub.cfg" ] || die "ISO staging missing grub.cfg"
+ok "ISO staging validated"
+
+ISO_OUT="$OUTPUT_DIR/$ISO_NAME"
+log "Generating bootable ISO -> $ISO_OUT"
+
+# grub-mkrescue needs xorriso and mtools; already checked.
+[ -n "${GRUB_MKRESCUE:-}" ] || die "Internal error: GRUB_MKRESCUE is not set (dependency validation should have failed earlier)."
+[ -x "$GRUB_MKRESCUE" ] || die "grub-mkrescue not found/executable: $GRUB_MKRESCUE"
+[ -n "${XORRISO:-}" ] || die "Internal error: XORRISO is not set (dependency validation should have failed earlier)."
+[ -x "$XORRISO" ] || die "xorriso not found/executable: $XORRISO"
+VOLID="LEAFOLEOS"
+log "Using grub-mkrescue: $GRUB_MKRESCUE"
+"$GRUB_MKRESCUE" -o "$ISO_OUT" "$ISO_WORK" -volid "$VOLID" 2>&1 | sed 's/^/[grub-mkrescue] /' || die "ISO generation failed ($GRUB_MKRESCUE/xorriso error)"
+
+[ -s "$ISO_OUT" ] || die "ISO generation produced empty file: $ISO_OUT"
+ok "ISO created: $ISO_OUT ($(du -h "$ISO_OUT" | awk '{print $1}'))"
+
+# ---------- ISO integrity/static validation ----------
+log "Validating ISO structure (static checks only; no boot/QEMU)..."
+ISO_LIST="/tmp/leafole-iso-list.$$"
+[ -n "${XORRISO:-}" ] && [ -x "$XORRISO" ] || die "xorriso not available for ISO validation: ${XORRISO:-<unset>}"
+if "$XORRISO" -indev "$ISO_OUT" -find / -name '*' 2>/dev/null > "$ISO_LIST"; then
+	grep -q '/boot/bzImage' "$ISO_LIST" || { rm -f "$ISO_LIST"; die "ISO validation failed: /boot/bzImage missing"; }
+	grep -q '/boot/initramfs.cpio.gz' "$ISO_LIST" || { rm -f "$ISO_LIST"; die "ISO validation failed: /boot/initramfs.cpio.gz missing"; }
+	grep -q '/boot/grub/grub.cfg' "$ISO_LIST" || { rm -f "$ISO_LIST"; die "ISO validation failed: /boot/grub/grub.cfg missing"; }
+	# BIOS boot catalog presence is typical for grub-mkrescue output.
+	if grep -q '/boot/grub/i386-pc/eltorito.img' "$ISO_LIST"; then
+		ok "ISO contains BIOS El Torito boot image"
+	else
+		warn "El Torito boot image not found in ISO listing (may vary by grub-mkrescue layout)"
+	fi
+	rm -f "$ISO_LIST"
+	ok "ISO structure validated"
+else
+	rm -f "$ISO_LIST"
+	warn "Could not inspect ISO contents with xorriso; file exists but structural listing check was skipped."
+fi
+
+# ---------- metadata ----------
+BUILD_INFO="$OUTPUT_DIR/build-info.txt"
+ISO_SIZE_BYTES="$(stat -c '%s' "$ISO_OUT" 2>/dev/null || stat -f '%z' "$ISO_OUT" 2>/dev/null || echo unknown)"
+ISO_SHA256="$(sha256sum "$ISO_OUT" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$ISO_OUT" 2>/dev/null | awk '{print $1}' || echo unavailable)"
+{
+	echo "LeafoleOS build artifact"
+	echo "milestone=0.2.0"
+	echo "date_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
+	echo "host_arch=$(uname -m)"
+	echo "target_arch=$TARGET_ARCH"
+	echo "kernel_source=$KERNEL_SRC"
+	echo "kernel_image=$KERNEL_OUT"
+	echo "initramfs=$INITRAMFS_OUT"
+	echo "iso=$ISO_OUT"
+	echo "iso_size_bytes=$ISO_SIZE_BYTES"
+	echo "iso_sha256=$ISO_SHA256"
+	echo "busybox=${BUSYBOX_BIN:-host-fallback}"
+	echo "version=$LEAFOLE_VERSION"
+	echo "codename=$LEAFOLE_CODENAME"
+} > "$BUILD_INFO"
+ok "Wrote build metadata: $BUILD_INFO"
+
+# ---------- summary ----------
+echo ""
+echo "========================================="
+echo " LeafoleOS build complete (Milestone 0.2)"
+echo "========================================="
+echo " Kernel:    $KERNEL_OUT"
+echo " Initramfs: $INITRAMFS_OUT"
+echo " ISO:       $ISO_OUT"
+echo " ISO size:  $(du -h "$ISO_OUT" | awk '{print $1}') ($ISO_SIZE_BYTES bytes)"
+echo " SHA256:    $ISO_SHA256"
+echo " Metadata:  $BUILD_INFO"
+echo ""
+echo "QEMU test (NOT executed by this script):"
+echo "  qemu-system-x86_64 -cdrom \"$ISO_OUT\" -m 1024 -serial stdio"
+echo "  # or: qemu-system-x86_64 -cdrom \"$ISO_OUT\" -nographic"
+echo ""
+echo "IMPORTANT: No boot test was performed. Do not claim boot success without a real boot test."
+echo "========================================="

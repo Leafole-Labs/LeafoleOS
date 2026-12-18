@@ -6,11 +6,17 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME="${HOME:-/root}"
 
 # Load config and branding (system paths first, then relative-to-script for dev).
+# Preserve explicit history env override if provided.
+_leafole_hist_env="${LEAFOLE_SHELL_HISTORY+x}"
+_leafole_hist_env_val="${LEAFOLE_SHELL_HISTORY-}"
 _script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd 2>/dev/null || echo "")"
 if [ -r /etc/leafole/leafole.conf ]; then
 	. /etc/leafole/leafole.conf
 elif [ -n "$_script_dir" ] && [ -r "$_script_dir/../config/leafole.conf" ]; then
 	. "$_script_dir/../config/leafole.conf"
+fi
+if [ "$_leafole_hist_env" = "x" ]; then
+	LEAFOLE_SHELL_HISTORY="$_leafole_hist_env_val"
 fi
 if [ -r /usr/share/leafole/banner.sh ]; then
 	. /usr/share/leafole/banner.sh
@@ -169,13 +175,26 @@ _interrupted=0
 trap '_interrupted=1; printf "\n"' INT
 trap '' QUIT
 
-# --- minimal line editor with TAB completion (no bash/readline dependency) ---
+# --- minimal line editor with TAB completion + history navigation (no bash/readline dependency) ---
 _stty_saved=""
 _le_last_tab_prefix=""
 _le_last_tab_count=0
 
 _le_restore_tty() {
 	[ -n "$_stty_saved" ] && stty "$_stty_saved" 2>/dev/null || true
+}
+
+_hist_count() {
+	[ -r "$HISTFILE" ] || { echo 0; return 0; }
+	wc -l < "$HISTFILE" 2>/dev/null | tr -d ' ' || echo 0
+}
+
+_hist_get() {
+	# $1 = 1-based line index
+	_idx="$1"
+	[ -r "$HISTFILE" ] || return 1
+	[ "$_idx" -ge 1 ] 2>/dev/null || return 1
+	sed -n "${_idx}p" "$HISTFILE" 2>/dev/null
 }
 
 _le_common_prefix() {
@@ -394,10 +413,13 @@ read_line_editor() {
 	printf '%s' "$_prompt"
 	_stty_saved="$(stty -g 2>/dev/null || true)"
 	# raw-ish mode: no canonical, no echo, but keep signals (intr/quit) so Ctrl+C works
-	stty -icanon -echo min 1 time 0 -icrnl -inlcr -igncr intr '^C' quit '^\.' erase '^?' 2>/dev/null || {
+	stty -icanon -echo min 1 time 0 -icrnl -inlcr -igncr intr '^C' quit '^\\.' erase '^?' 2>/dev/null || {
 		_le_restore_tty; _stty_saved=""; printf '%s' ""; IFS= read -r REPLY; return $?
 	}
 	_buf=""
+	_hist_pos=0          # 0 = not browsing; otherwise 1..N (1 = oldest, N = newest)
+	_hist_saved_line=""  # line before entering history browsing
+	_hist_total="$(_hist_count 2>/dev/null || echo 0)"
 	while :; do
 		# Read one byte; command substitution strips trailing newlines.
 		# Use an 'x' sentinel via echo so a captured newline becomes "\nx" before stripping.
@@ -418,6 +440,7 @@ read_line_editor() {
 		_nl='
 '
 		_cr="$(printf '\r')"
+		_esc="$(printf '\033')"
 		case "$_ch" in
 			"$_nl"|"$_cr")
 				printf '\n'
@@ -447,7 +470,9 @@ read_line_editor() {
 					printf '\b \b'
 				fi
 				_le_last_tab_prefix=""; _le_last_tab_count=0
+				_hist_pos=0; _hist_saved_line=""
 				;;
+
 			"$(printf '\003')")
 				# Ctrl+C (if delivered as char)
 				printf '^C\n'
@@ -465,6 +490,49 @@ read_line_editor() {
 					return 1
 				fi
 				;;
+			"$_esc")
+				# Escape sequence (arrows, etc.): ESC [ A/B/C/D
+				_ch2="$(dd bs=1 count=1 2>/dev/null; echo x)"
+				_ch2="${_ch2%x}"
+				if [ "$_ch2" = "[" ]; then
+					_ch3="$(dd bs=1 count=1 2>/dev/null; echo x)"
+					_ch3="${_ch3%x}"
+					case "$_ch3" in
+						A|B)
+							_hist_total="$(_hist_count 2>/dev/null || echo 0)"
+							if [ "$_hist_total" -gt 0 ] 2>/dev/null; then
+								if [ "$_ch3" = "A" ]; then
+									# Up
+									if [ "$_hist_pos" -eq 0 ] 2>/dev/null; then
+										_hist_saved_line="$_buf"
+										_hist_pos="$_hist_total"
+									elif [ "$_hist_pos" -gt 1 ] 2>/dev/null; then
+										_hist_pos=$((_hist_pos - 1))
+									fi
+									# at oldest: keep _hist_pos
+									_buf="$(_hist_get "$_hist_pos" 2>/dev/null || true)"
+								else
+									# Down
+									if [ "$_hist_pos" -eq 0 ] 2>/dev/null; then
+										: # not browsing, nothing to do
+									elif [ "$_hist_pos" -lt "$_hist_total" ] 2>/dev/null; then
+										_hist_pos=$((_hist_pos + 1))
+										_buf="$(_hist_get "$_hist_pos" 2>/dev/null || true)"
+									else
+										# was at newest -> restore saved line
+										_hist_pos=0
+										_buf="$_hist_saved_line"
+									fi
+								fi
+								printf '\r\033[2K%s%s' "$_prompt" "$_buf"
+								_le_last_tab_prefix=""; _le_last_tab_count=0
+							fi
+							;;
+						# ignore left/right and other CSI sequences for now
+						*) ;;
+					esac
+				fi
+				;;
 			*)
 				# ignore other control chars except printable
 				case "$_ch" in
@@ -472,7 +540,9 @@ read_line_editor() {
 						_buf="${_buf}${_ch}"
 						printf '%s' "$_ch"
 						_le_last_tab_prefix=""; _le_last_tab_count=0
+						_hist_pos=0; _hist_saved_line=""
 						;;
+
 				esac
 				;;
 		esac

@@ -102,7 +102,7 @@ done
 KERNEL_SRC="${LEAFOLE_KERNEL_SRC:-$KERNEL_SRC_DEFAULT}"
 
 # ---------- load version ----------
-LEAFOLE_VERSION="0.4.0"
+LEAFOLE_VERSION="0.4.1-dev"
 LEAFOLE_CODENAME="Terminal Package Manager"
 if [ -f "$CONFIG_FILE" ]; then
 	# shellcheck disable=SC1090

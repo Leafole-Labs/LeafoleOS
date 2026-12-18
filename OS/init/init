@@ -1,6 +1,6 @@
 #!/bin/sh
 # LeafoleOS init (PID 1)
-# Minimal userspace initializer for the LeafoleOS milestone 0.1 environment.
+# Minimal userspace initializer for the LeafoleOS environment.
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
@@ -26,7 +26,7 @@ emergency_shell() {
 	echo "[FAIL] Critical initialization error: $1"
 	echo "Dropping to an emergency shell. Exit the shell to attempt a reboot."
 	if command -v /bin/sh >/dev/null 2>&1; then
-		/bin/sh
+		setsid -c /bin/sh -l </dev/console >/dev/console 2>&1 || /bin/sh
 	else
 		echo "[FAIL] No /bin/sh available. Sleeping."
 		sleep 999999
@@ -94,9 +94,35 @@ do_shutdown() {
 	sleep 999999
 }
 
+parse_cmdline() {
+	LEAFOLE_BOOT_MODE="terminal"
+	[ -r /proc/cmdline ] || return 0
+	_cmdline="$(cat /proc/cmdline 2>/dev/null || true)"
+	for _p in $_cmdline; do
+		case "$_p" in
+			leafole.boot=*) LEAFOLE_BOOT_MODE="${_p#leafole.boot=}" ;;
+		esac
+	done
+}
+
 # --- Early mount of /proc so we can detect mount status ---
 mkdir -p /proc /sys /dev /run 2>/dev/null || true
 mount -t proc proc /proc 2>/dev/null || true
+parse_cmdline
+
+# Ensure controlling terminal / sane line discipline for Ctrl+C on console.
+if command -v cttyhack >/dev/null 2>&1; then
+	# cttyhack is a BusyBox applet; only useful when exec'd, so don't use it here.
+	:
+fi
+if [ -c /dev/console ]; then
+	# Make sure stdin/stdout/stderr point to console.
+	exec </dev/console >/dev/console 2>&1
+fi
+if command -v stty >/dev/null 2>&1 && [ -t 0 ]; then
+	stty sane 2>/dev/null || true
+	stty intr '^C' quit '^\.' susp '^Z' erase '^?' echo 2>/dev/null || true
+fi
 
 # Clear screen for a clean boot.
 if command -v clear >/dev/null 2>&1; then
@@ -130,12 +156,22 @@ if ! mount_fs devtmpfs devtmpfs /dev ""; then
 		[ -c /dev/zero ]    || mknod -m 666 /dev/zero c 1 5 2>/dev/null || true
 		[ -c /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null || true
 		[ -c /dev/tty ]     || mknod -m 666 /dev/tty c 5 0 2>/dev/null || true
+		[ -c /dev/tty0 ]    || mknod -m 600 /dev/tty0 c 4 0 2>/dev/null || true
 		leafole_status ok "Mounted /dev (tmpfs fallback)"
 	else
 		leafole_status fail "Failed to mount /dev (continuing)"
 	fi
 else
 	leafole_status ok "Mounted /dev"
+fi
+
+# Re-bind stdio to console after /dev is mounted.
+if [ -c /dev/console ]; then
+	exec </dev/console >/dev/console 2>&1
+fi
+if command -v stty >/dev/null 2>&1 && [ -t 0 ]; then
+	stty sane 2>/dev/null || true
+	stty intr '^C' quit '^\.' susp '^Z' erase '^?' echo 2>/dev/null || true
 fi
 
 if ! mount_fs tmpfs tmpfs /run "mode=0755"; then
@@ -145,8 +181,9 @@ else
 fi
 
 # Optional helpful mounts.
-mount_fs devpts devpts /dev/pts "gid=5,mode=620" 2>/dev/null && \
+mount_fs devpts devpts /dev/pts "gid=5,mode=620,ptmxmode=666" 2>/dev/null && \
 	leafole_status ok "Mounted /dev/pts" || true
+[ -e /dev/ptmx ] || ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null || true
 mount_fs tmpfs tmpfs /tmp "mode=1777" 2>/dev/null || true
 
 # Basic system setup.
@@ -162,6 +199,23 @@ mkdir -p /root 2>/dev/null || true
 # Record boot time.
 date '+%Y-%m-%d %H:%M:%S UTC' > /run/leafole.boot 2>/dev/null || true
 
+# Networking (best effort; never block shell).
+if [ -x /usr/share/leafole/init-network.sh ]; then
+	/usr/share/leafole/init-network.sh || leafole_status fail "Networking script returned error (continuing)"
+else
+	leafole_status wait "Networking script not found (skipping)"
+fi
+
+# Optional Plasma/graphical boot mode (separate rootfs on ISO). Falls back to terminal.
+if [ "${LEAFOLE_BOOT_MODE:-terminal}" = "plasma" ]; then
+	leafole_status wait "Plasma boot requested (leafole.boot=plasma)"
+	if [ -x /usr/share/leafole/start-plasma.sh ]; then
+		/usr/share/leafole/start-plasma.sh || leafole_status fail "Plasma startup failed; falling back to terminal"
+	else
+		leafole_status fail "Plasma startup script missing; falling back to terminal"
+	fi
+fi
+
 leafole_status ok "System initialization complete"
 echo ""
 echo "   Welcome to ${LEAFOLE_NAME:-LeafoleOS}."
@@ -175,8 +229,14 @@ SHELL_BIN="/usr/bin/leafole-shell"
 
 while true; do
 	if [ -x "$SHELL_BIN" ]; then
-		"$SHELL_BIN"
-		_rc=$?
+		# Run shell in its own session with controlling terminal when possible.
+		if command -v setsid >/dev/null 2>&1; then
+			setsid -c "$SHELL_BIN" </dev/console >/dev/console 2>&1
+			_rc=$?
+		else
+			"$SHELL_BIN"
+			_rc=$?
+		fi
 	else
 		echo "[FAIL] No shell found at $SHELL_BIN"
 		_rc=127

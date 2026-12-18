@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# LeafoleOS build script (Milestone 0.2: First Boot ISO)
+# LeafoleOS build script (Milestone 0.3: Networking and curl)
 # Builds kernel (if needed), initramfs, GRUB-staged ISO tree, and a bootable x86_64 ISO.
 #
 # Usage:
@@ -104,7 +104,7 @@ fi
 [ -n "$ISO_NAME" ] || ISO_NAME="leafoleos-${LEAFOLE_VERSION}-x86_64.iso"
 
 # ---------- environment / deps ----------
-log "LeafoleOS build starting (Milestone 0.2)"
+log "LeafoleOS build starting (Milestone 0.3)"
 log "Project root: $PROJECT_ROOT"
 log "Kernel source: $KERNEL_SRC"
 log "Output dir:    $OUTPUT_DIR"
@@ -228,6 +228,26 @@ if [ -z "$GRUB_PC_DIR" ]; then
 	MISSING_ISO+=("grub-pc-bin (grub i386-pc modules not found)")
 fi
 
+# curl/HTTPS (Milestone 0.3)
+CURL_BIN="${LEAFOLE_CURL:-}"
+if [ -z "$CURL_BIN" ] && need_cmd curl; then CURL_BIN="$(command -v curl)"; fi
+CA_BUNDLE="${LEAFOLE_CA_BUNDLE:-}"
+if [ -z "$CA_BUNDLE" ]; then
+	for cand in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+		if [ -f "$cand" ]; then CA_BUNDLE="$cand"; break; fi
+	done
+fi
+if [ -z "$CURL_BIN" ]; then
+	MISSING_INITRAMFS+=("curl (install curl, or set LEAFOLE_CURL=/path/to/curl)")
+fi
+if [ -n "$CURL_BIN" ] && [ -z "$CA_BUNDLE" ]; then
+	MISSING_INITRAMFS+=("ca-certificates (CA bundle not found; set LEAFOLE_CA_BUNDLE=/path/to/ca-bundle.crt)")
+fi
+if [ -n "$CURL_BIN" ] && ! need_cmd ldd; then
+	MISSING_INITRAMFS+=("ldd (needed to copy curl shared library dependencies)")
+fi
+
+
 print_missing() {
 	local title="$1"; shift
 	local arr=("$@")
@@ -251,7 +271,7 @@ fi
 
 if [ "$DEPS_OK" -ne 1 ]; then
 	err ""
-	err "Debian/Ubuntu install (Milestone 0.2):"
+	err "Debian/Ubuntu install (Milestone 0.3):"
 	err "  sudo apt-get update"
 	err "  sudo apt-get install build-essential bc flex bison libelf-dev libssl-dev libncurses-dev dwarves \\"
 	err "    busybox-static cpio gzip xz-utils grub-pc-bin grub-common xorriso mtools"
@@ -334,23 +354,29 @@ if [ "$SKIP_KERNEL" -eq 0 ] && [ -z "$EXISTING_KERNEL" ]; then
 		( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" "$KERNEL_DEFCONFIG" ) || die "make $KERNEL_DEFCONFIG failed"
 	fi
 
-	# Ensure required options for initramfs + serial console boot (best-effort).
+	# Ensure required options for initramfs + serial console boot + basic networking (best-effort).
 	CONFIG_TOOL="$KERNEL_SRC/scripts/config"
 	if [ -x "$CONFIG_TOOL" ]; then
-		log "Enforcing required kernel options for initramfs/serial boot..."
+		log "Enforcing required kernel options for initramfs/serial/networking/graphics..."
 		(
 			cd "$KERNEL_SRC"
 			"$CONFIG_TOOL" --file "$KERNEL_BUILD_DIR/.config" \
 				-e 64BIT -e X86_64 \
 				-e BLK_DEV_INITRD -e RD_GZIP \
-				-e PROC_FS -e SYSFS -e TMPFS -e DEVTMPFS \
+				-e PROC_FS -e SYSFS -e TMPFS -e DEVTMPFS -e DEVTMPFS_MOUNT \
 				-e PRINTK -e EARLY_PRINTK \
 				-e TTY -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
 				-e BINFMT_ELF -e BINFMT_SCRIPT \
-				-e UNIX -e NET \
-				-e PCI -e ACPI \
-				-e VIRTIO -e VIRTIO_PCI -e VIRTIO_BLK -e VIRTIO_CONSOLE \
-				-e ISO9660_FS \
+				-e PACKET -e UNIX -e INET -e NETDEVICES -e NET_CORE -e ETHERNET \
+				-e NET_VENDOR_INTEL -e E1000 -e E1000E \
+				-e NET_VENDOR_AMD -e PCNET32 \
+				-e NET_VENDOR_REALTEK -e 8139TOO -e 8139CP \
+				-e NET_FAILOVER -e VIRTIO_NET \
+				-e PCI -e PCI_MSI -e ACPI \
+				-e VIRTIO -e VIRTIO_PCI -e VIRTIO_PCI_LEGACY -e VIRTIO_BLK -e VIRTIO_CONSOLE \
+				-e ISO9660_FS -e LOOP -e SQUASHFS -e SQUASHFS_XZ -e SQUASHFS_ZSTD -e SQUASHFS_FILE_DIRECT \
+				-e DRM -e DRM_KMS_HELPER -e DRM_VIRTIO_GPU -e DRM_BOCHS -e DRM_SIMPLEDRM -e FB -e FRAMEBUFFER_CONSOLE \
+				-e INPUT_EVDEV -e HID_GENERIC -e USB_HID -e USB_XHCI_HCD -e USB_EHCI_HCD \
 				-e CMDLINE_BOOL 2>/dev/null || true
 			# Ensure no initramfs source is baked in.
 			"$CONFIG_TOOL" --file "$KERNEL_BUILD_DIR/.config" --set-str INITRAMFS_SOURCE "" 2>/dev/null || true
@@ -502,8 +528,10 @@ chmod 1777 "$INITRAMFS_WORK/tmp"
 cp -f "$OS_DIR/init/init" "$INITRAMFS_WORK/init"
 cp -f "$OS_DIR/shell/leafole-shell" "$INITRAMFS_WORK/usr/bin/leafole-shell"
 cp -f "$OS_DIR/interface/banner.sh" "$INITRAMFS_WORK/usr/share/leafole/banner.sh"
+cp -f "$OS_DIR/network/init-network.sh" "$INITRAMFS_WORK/usr/share/leafole/init-network.sh"
+cp -f "$OS_DIR/plasma/start-plasma.sh" "$INITRAMFS_WORK/usr/share/leafole/start-plasma.sh"
 cp -f "$CONFIG_FILE" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
-chmod 0755 "$INITRAMFS_WORK/init" "$INITRAMFS_WORK/usr/bin/leafole-shell"
+chmod 0755 "$INITRAMFS_WORK/init" "$INITRAMFS_WORK/usr/bin/leafole-shell" "$INITRAMFS_WORK/usr/share/leafole/init-network.sh" "$INITRAMFS_WORK/usr/share/leafole/start-plasma.sh"
 chmod 0644 "$INITRAMFS_WORK/usr/share/leafole/banner.sh" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
 ln -sf /usr/bin/leafole-shell "$INITRAMFS_WORK/bin/leafole-shell"
 
@@ -524,6 +552,19 @@ root:x:0:
 tty:x:5:
 GROUP
 printf 'leafoleos\n' > "$INITRAMFS_WORK/etc/hostname"
+cat > "$INITRAMFS_WORK/etc/hosts" <<'HOSTS'
+127.0.0.1	localhost leafoleos
+::1		localhost ip6-localhost ip6-loopback
+HOSTS
+cat > "$INITRAMFS_WORK/etc/nsswitch.conf" <<'NSS'
+hosts: files dns
+networks: files
+NSS
+cat > "$INITRAMFS_WORK/etc/resolv.conf" <<'DNS'
+# Populated at boot by init-network.sh (DHCP) or kept as fallback.
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+DNS
 
 install_busybox() {
 	local bb="$1"
@@ -562,6 +603,77 @@ install_host_fallback() {
 	done
 }
 
+copy_runtime_libs() {
+	# Copy a binary and its shared library dependencies into initramfs.
+	local bin="$1" destbin="$2"
+	[ -x "$bin" ] || return 1
+	mkdir -p "$(dirname "$INITRAMFS_WORK$destbin")"
+	cp -f "$bin" "$INITRAMFS_WORK$destbin"
+	chmod 0755 "$INITRAMFS_WORK$destbin"
+
+	# Interpreter (dynamic linker)
+	local interp
+	interp="$(readelf -l "$bin" 2>/dev/null | awk '/interpreter/ {gsub(/[\[\]]/,"",$NF); print $NF; exit}')"
+	if [ -n "$interp" ] && [ -e "$interp" ]; then
+		mkdir -p "$INITRAMFS_WORK$(dirname "$interp")"
+		cp -L "$interp" "$INITRAMFS_WORK$interp" 2>/dev/null || true
+	fi
+
+	# Shared libs from ldd
+	ldd "$bin" 2>/dev/null | awk '/=> \// {print $3} /ld-linux/ && $1 ~ /^\// {print $1}' | while IFS= read -r lib; do
+		[ -n "$lib" ] && [ -e "$lib" ] || continue
+		mkdir -p "$INITRAMFS_WORK$(dirname "$lib")"
+		cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
+	done
+}
+
+install_curl() {
+	[ -n "$CURL_BIN" ] && [ -x "$CURL_BIN" ] || return 1
+	log "Installing curl: $CURL_BIN"
+	copy_runtime_libs "$CURL_BIN" "/usr/bin/curl"
+
+	# DNS resolver NSS modules commonly needed by glibc programs
+	for lib in /usr/lib/x86_64-linux-gnu/libnss_dns.so.2 /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libresolv.so.2; do
+		if [ -e "$lib" ]; then
+			mkdir -p "$INITRAMFS_WORK$(dirname "$lib")"
+			cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
+		fi
+	done
+	# Some systems place these elsewhere
+	for lib in /lib/x86_64-linux-gnu/libnss_dns.so.2 /lib/x86_64-linux-gnu/libnss_files.so.2 /lib/x86_64-linux-gnu/libresolv.so.2; do
+		if [ -e "$lib" ]; then
+			mkdir -p "$INITRAMFS_WORK$(dirname "$lib")"
+			cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
+		fi
+	done
+
+	# CA certificates
+	if [ -n "$CA_BUNDLE" ] && [ -f "$CA_BUNDLE" ]; then
+		mkdir -p "$INITRAMFS_WORK/etc/ssl/certs"
+		cp -f "$CA_BUNDLE" "$INITRAMFS_WORK/etc/ssl/certs/ca-certificates.crt"
+		chmod 0644 "$INITRAMFS_WORK/etc/ssl/certs/ca-certificates.crt"
+		# Common paths expected by OpenSSL/libcurl builds
+		mkdir -p "$INITRAMFS_WORK/etc/ssl"
+		ln -sf /etc/ssl/certs/ca-certificates.crt "$INITRAMFS_WORK/etc/ssl/cert.pem" 2>/dev/null || true
+		mkdir -p "$INITRAMFS_WORK/usr/lib/ssl"
+		ln -sf /etc/ssl/certs/ca-certificates.crt "$INITRAMFS_WORK/usr/lib/ssl/cert.pem" 2>/dev/null || true
+		ln -sf /etc/ssl/certs "$INITRAMFS_WORK/usr/lib/ssl/certs" 2>/dev/null || true
+	fi
+
+	# Validate curl deps were copied (static check; no runtime execution).
+	local missing_libs
+	missing_libs="$(ldd "$CURL_BIN" 2>/dev/null | awk '/not found/ {print $1}')"
+	if [ -n "$missing_libs" ]; then
+		err "curl has missing shared libraries on host:"
+		printf '%s
+' "$missing_libs" >&2
+		return 1
+	fi
+	[ -x "$INITRAMFS_WORK/usr/bin/curl" ] || return 1
+	[ -f "$INITRAMFS_WORK/etc/ssl/certs/ca-certificates.crt" ] || warn "CA bundle not present in initramfs; HTTPS validation may fail"
+	ok "Installed curl and runtime dependencies"
+}
+
 if [ -n "$BUSYBOX_BIN" ] && [ -x "$BUSYBOX_BIN" ]; then
 	install_busybox "$BUSYBOX_BIN"
 	ok "Installed busybox: $BUSYBOX_BIN"
@@ -570,8 +682,14 @@ else
 	install_host_fallback
 fi
 
+if [ -n "$CURL_BIN" ] && [ -x "$CURL_BIN" ]; then
+	install_curl || warn "Failed to install curl into initramfs"
+else
+	warn "curl not installed in initramfs (missing host curl)."
+fi
+
 # Validate required executables exist in initramfs.
-REQUIRED_CMDS=(sh mount umount uname hostname cat ls ps dmesg clear reboot poweroff)
+REQUIRED_CMDS=(sh mount umount uname hostname cat ls ps dmesg clear reboot poweroff ip ping udhcpc)
 for cmd in "${REQUIRED_CMDS[@]}"; do
 	if [ ! -x "$INITRAMFS_WORK/bin/$cmd" ] && [ ! -L "$INITRAMFS_WORK/bin/$cmd" ] && [ ! -x "$INITRAMFS_WORK/usr/bin/$cmd" ]; then
 		# last-chance copy from host only for fallback mode
@@ -583,6 +701,10 @@ for cmd in "${REQUIRED_CMDS[@]}"; do
 done
 [ -x "$INITRAMFS_WORK/init" ] || die "Initramfs /init is not executable"
 [ -x "$INITRAMFS_WORK/usr/bin/leafole-shell" ] || die "LeafoleOS shell is not executable"
+[ -x "$INITRAMFS_WORK/usr/share/leafole/init-network.sh" ] || die "Network init script missing from initramfs"
+if [ -n "$CURL_BIN" ]; then
+	[ -x "$INITRAMFS_WORK/usr/bin/curl" ] || die "curl was requested/found on host but is missing from initramfs"
+fi
 ok "Initramfs payload validated (required executables present)"
 
 mkdir -p "$OUTPUT_DIR"
@@ -601,6 +723,8 @@ list_initramfs "$INITRAMFS_OUT" > "$LIST_FILE" 2>/dev/null || true
 grep -Eq '(^\./init$|^init$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: /init missing from archive"; }
 grep -Eq '(^\./usr/bin/leafole-shell$|^usr/bin/leafole-shell$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: leafole-shell missing"; }
 grep -Eq '(^\./etc/leafole/leafole.conf$|^etc/leafole/leafole.conf$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: config missing"; }
+grep -Eq '(^\./usr/share/leafole/init-network.sh$|^usr/share/leafole/init-network.sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: init-network.sh missing"; }
+grep -Eq '(^\./usr/share/leafole/start-plasma.sh$|^usr/share/leafole/start-plasma.sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: start-plasma.sh missing"; }
 grep -Eq '(^\./bin/sh$|^bin/sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: /bin/sh missing"; }
 rm -f "$LIST_FILE"
 ok "Initramfs archive contents validated"
@@ -626,6 +750,7 @@ chmod 0644 "$ISO_WORK/boot/bzImage" "$ISO_WORK/boot/initramfs.cpio.gz"
 # GRUB config (branding + serial + kernel params)
 # Default kernel cmdline (as requested): earlycon + tty0 + verbose logging.
 LEAFOLE_KERNEL_CMDLINE="earlycon=uart,io,0x3f8,115200 console=tty0 ignore_loglevel loglevel=8"
+LEAFOLE_KERNEL_CMDLINE_PLASMA="${LEAFOLE_KERNEL_CMDLINE} leafole.boot=plasma"
 cat > "$ISO_WORK/boot/grub/grub.cfg" <<GRUB
 set default=0
 set timeout=5
@@ -635,28 +760,38 @@ serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
 terminal_input console serial
 terminal_output console serial
 
-menuentry "LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME})" {
-    echo "Loading LeafoleOS kernel..."
+menuentry "LeafoleOS — Terminal (default)" {
+    echo "Loading LeafoleOS kernel (Terminal)..."
     linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
     echo "Loading LeafoleOS initramfs..."
     initrd /boot/initramfs.cpio.gz
 }
 
-menuentry "LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME}) - verbose" {
+menuentry "LeafoleOS — KDE Plasma" {
+    echo "Loading LeafoleOS kernel (KDE Plasma)..."
+    linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE_PLASMA}
+    echo "Loading LeafoleOS initramfs..."
+    initrd /boot/initramfs.cpio.gz
+}
+
+menuentry "LeafoleOS — Terminal (verbose)" {
     echo "Loading LeafoleOS kernel (verbose)..."
-    linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
-    echo "Loading LeafoleOS initramfs..."
-    initrd /boot/initramfs.cpio.gz
-}
-
-menuentry "LeafoleOS ${LEAFOLE_VERSION} - serial console" {
-    echo "Loading LeafoleOS kernel (serial)..."
     linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
     echo "Loading LeafoleOS initramfs..."
     initrd /boot/initramfs.cpio.gz
 }
 GRUB
 ok "GRUB config written: $ISO_WORK/boot/grub/grub.cfg"
+
+# Optional graphical rootfs (KDE Plasma) - separate from initramfs.
+PLASMA_ROOTFS="${LEAFOLE_PLASMA_ROOTFS:-$OUTPUT_DIR/rootfs.squashfs}"
+if [ -f "$PLASMA_ROOTFS" ]; then
+	mkdir -p "$ISO_WORK/leafole"
+	cp -f "$PLASMA_ROOTFS" "$ISO_WORK/leafole/rootfs.squashfs"
+	ok "Plasma rootfs included: $PLASMA_ROOTFS ($(du -h "$PLASMA_ROOTFS" | awk '{print $1}'))"
+else
+	warn "Plasma rootfs not found ($PLASMA_ROOTFS). KDE Plasma menu entry will be present but will fall back to terminal unless rootfs is built."
+fi
 
 # Validate staging.
 [ -s "$ISO_WORK/boot/bzImage" ] || die "ISO staging missing kernel image"
@@ -706,7 +841,7 @@ ISO_SIZE_BYTES="$(stat -c '%s' "$ISO_OUT" 2>/dev/null || stat -f '%z' "$ISO_OUT"
 ISO_SHA256="$(sha256sum "$ISO_OUT" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$ISO_OUT" 2>/dev/null | awk '{print $1}' || echo unavailable)"
 {
 	echo "LeafoleOS build artifact"
-	echo "milestone=0.2.0"
+	echo "milestone=0.3.0"
 	echo "date_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
 	echo "host_arch=$(uname -m)"
 	echo "target_arch=$TARGET_ARCH"
@@ -725,7 +860,7 @@ ok "Wrote build metadata: $BUILD_INFO"
 # ---------- summary ----------
 echo ""
 echo "========================================="
-echo " LeafoleOS build complete (Milestone 0.2)"
+echo " LeafoleOS build complete (Milestone 0.4-dev)"
 echo "========================================="
 echo " Kernel:    $KERNEL_OUT"
 echo " Initramfs: $INITRAMFS_OUT"
@@ -733,10 +868,14 @@ echo " ISO:       $ISO_OUT"
 echo " ISO size:  $(du -h "$ISO_OUT" | awk '{print $1}') ($ISO_SIZE_BYTES bytes)"
 echo " SHA256:    $ISO_SHA256"
 echo " Metadata:  $BUILD_INFO"
+if [ -f "$ISO_WORK/leafole/rootfs.squashfs" ]; then
+	echo " Plasma:    included (rootfs.squashfs)"
+else
+	echo " Plasma:    NOT included (terminal boot still works; graphical entry falls back)"
+fi
 echo ""
 echo "QEMU test (NOT executed by this script):"
-echo "  qemu-system-x86_64 -cdrom \"$ISO_OUT\" -m 1024 -serial stdio"
-echo "  # or: qemu-system-x86_64 -cdrom \"$ISO_OUT\" -nographic"
+echo "  qemu-system-x86_64 -cdrom \"$ISO_OUT\" -m 2048 -serial stdio"
 echo ""
 echo "IMPORTANT: No boot test was performed. Do not claim boot success without a real boot test."
 echo "========================================="

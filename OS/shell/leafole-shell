@@ -1,6 +1,6 @@
 #!/bin/sh
-# LeafoleOS interactive shell (milestone 0.1)
-# A small, honest shell wrapper with built-ins and command execution.
+# LeafoleOS interactive shell
+# Small shell wrapper with built-ins and command execution.
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME="${HOME:-/root}"
@@ -52,6 +52,10 @@ Built-in commands:
   cat [file]        Show file contents (system command)
   ps [args]         List processes (system command)
   dmesg [args]      Show kernel messages (system command)
+  ip/ifconfig       Network interface tools (system command)
+  ping [host]       Test connectivity (system command)
+  udhcpc            Request DHCP lease (system command)
+  curl [url]        HTTP/HTTPS client (system command)
   reboot            Reboot the system
   poweroff          Power off the system
   exit              Exit the shell (returns to init)
@@ -123,8 +127,18 @@ show_history() {
 	done < "$HISTFILE"
 }
 
-# Trap Ctrl-C so it doesn't kill the shell itself.
-trap '' INT
+# Ensure terminal delivers Ctrl+C/Ctrl+\ to the foreground process group.
+# The shell itself should not die on SIGINT; foreground children should.
+if [ -t 0 ] && command -v stty >/dev/null 2>&1; then
+	stty sane 2>/dev/null || true
+	stty intr '^C' quit '^\.' erase '^?' 2>/dev/null || true
+fi
+
+# Keep the shell alive on Ctrl+C, but do NOT ignore SIGINT for child processes.
+# We reset SIGINT in the child before exec.
+_interrupted=0
+trap '_interrupted=1; printf "\n"' INT
+trap '' QUIT
 
 # Ensure history file location exists and is writable; fall back if not.
 _hist_dir="$(dirname "$HISTFILE")"
@@ -141,11 +155,18 @@ while true; do
 	_cwd="$(pwd 2>/dev/null || echo /)"
 	printf '%sleafoleos%s:%s%s%s$ ' "$C_GREEN" "$C_RESET" "$C_CYAN" "$_cwd" "$C_RESET"
 
-	# Read a line. EOF exits the shell.
+	# Read a line. EOF exits the shell. Ctrl+C should interrupt read but keep shell alive.
+	_interrupted=0
 	if ! IFS= read -r _cmdline; then
 		echo ""
+		if [ "${_interrupted:-0}" = "1" ]; then
+			_interrupted=0
+			continue
+		fi
+		# Ctrl+D / EOF
 		break
 	fi
+	_interrupted=0
 
 	# Trim leading/trailing whitespace (simple).
 	# shellcheck disable=SC2086
@@ -209,10 +230,19 @@ while true; do
 			echo "$@"
 			;;
 		*)
-			# Execute via PATH.
+			# Execute via PATH. Run in a subshell so we can restore default SIGINT
+			# for the foreground command (the shell itself traps INT).
 			if command -v "$_cmd" >/dev/null 2>&1; then
 				shift
-				"$_cmd" "$@"
+				(
+					trap - INT QUIT
+					exec "$_cmd" "$@"
+				)
+				_status=$?
+				# 130 = 128+SIGINT; show a newline is handled by trap, but be tidy.
+				if [ "$_status" -eq 130 ]; then
+					:
+				fi
 			else
 				echo "leafole: $_cmd: command not found"
 			fi

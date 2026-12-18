@@ -494,6 +494,12 @@ if [ "$SKIP_KERNEL" -eq 0 ] && [ -z "$EXISTING_KERNEL" ]; then
 				-e NET_FAILOVER -e VIRTIO_NET \
 				-e PCI -e PCI_MSI -e ACPI \
 				-e VIRTIO -e VIRTIO_PCI -e VIRTIO_PCI_LEGACY -e VIRTIO_BLK -e VIRTIO_CONSOLE \
+				-e SCSI -e BLK_DEV_SD -e BLK_DEV_SR -e CHR_DEV_SG \
+				-e ATA -e SATA_AHCI -e ATA_PIIX -e PATA_AMD -e PATA_OLDPIIX \
+				-e NVME_CORE -e BLK_DEV_NVME \
+				-e USB_SUPPORT -e USB -e USB_XHCI_HCD -e USB_EHCI_HCD -e USB_OHCI_HCD -e USB_UHCI_HCD -e USB_STORAGE -e USB_UAS \
+				-e MMC -e MMC_BLOCK -e MMC_SDHCI -e MMC_SDHCI_PCI \
+				-e VIRTIO_SCSI -e SCSI_VIRTIO \
 				-e ISO9660_FS \
 				-e CMDLINE_BOOL 2>/dev/null || true
 			# Ensure no initramfs source is baked in.
@@ -1077,6 +1083,58 @@ NANORC
 }
 
 install_terminal_tools || warn "Failed to install terminal tools (continuing)"
+
+install_installer_runtime() {
+	# Additive: tools needed by los-install (disk install / GRUB / mkfs / copy).
+	# Best-effort; warns on missing host tools.
+	local bins=(
+		/usr/sbin/sfdisk /usr/sbin/fdisk /usr/sbin/cfdisk
+		/usr/sbin/mkfs.ext4 /usr/sbin/mke2fs /usr/sbin/mkfs.vfat /usr/sbin/mkswap
+		/usr/sbin/e2fsck /usr/sbin/fsck.ext4 /usr/sbin/fsck /usr/sbin/resize2fs
+		/usr/sbin/blkid /usr/bin/lsblk /usr/bin/findmnt
+		/usr/bin/rsync /usr/bin/file /usr/bin/partprobe
+		/usr/sbin/grub-install /usr/sbin/grub-bios-setup /usr/bin/grub-editenv /usr/sbin/grub-probe
+		/usr/bin/lsb_release
+		/usr/bin/chpasswd /usr/sbin/chpasswd /usr/sbin/useradd /usr/sbin/adduser /usr/sbin/usermod
+	)
+	local b
+	for b in "${bins[@]}"; do
+		if [ -x "$b" ]; then
+			copy_runtime_libs "$b" "$b" || true
+		fi
+	done
+
+	# GRUB modules/data needed by grub-install for BIOS i386-pc.
+	for d in /usr/lib/grub/i386-pc /usr/share/grub; do
+		if [ -d "$d" ]; then
+			mkdir -p "$INITRAMFS_WORK$d"
+			cp -a "$d/." "$INITRAMFS_WORK$d/" 2>/dev/null || true
+			ok "Copied grub data: $d"
+		fi
+	done
+
+	# Ensure basic sbin symlinks exist for installer use.
+	for t in mkfs.ext4 mke2fs e2fsck fsck.ext4 sfdisk fdisk mkswap grub-install grub-bios-setup; do
+		if [ -x "$INITRAMFS_WORK/usr/sbin/$t" ] && [ ! -e "$INITRAMFS_WORK/sbin/$t" ]; then
+			mkdir -p "$INITRAMFS_WORK/sbin"
+			ln -sf "../usr/sbin/$t" "$INITRAMFS_WORK/sbin/$t" 2>/dev/null || true
+		fi
+		if [ -x "$INITRAMFS_WORK/usr/bin/$t" ] && [ ! -e "$INITRAMFS_WORK/bin/$t" ]; then
+			ln -sf "../usr/bin/$t" "$INITRAMFS_WORK/bin/$t" 2>/dev/null || true
+		fi
+	done
+
+	# Validation (non-fatal warnings).
+	[ -x "$INITRAMFS_WORK/usr/sbin/mkfs.ext4" ] || warn "mkfs.ext4 missing from initramfs (disk install cannot format ext4)"
+	[ -x "$INITRAMFS_WORK/usr/sbin/sfdisk" ] || [ -x "$INITRAMFS_WORK/usr/sbin/fdisk" ] || warn "sfdisk/fdisk missing from initramfs (disk install cannot partition)"
+	[ -x "$INITRAMFS_WORK/usr/sbin/grub-install" ] || warn "grub-install missing from initramfs (disk install cannot install bootloader)"
+	[ -d "$INITRAMFS_WORK/usr/lib/grub/i386-pc" ] || warn "grub i386-pc modules missing from initramfs"
+	ok "Installed installer runtime tools (best-effort)"
+}
+
+if [ "${LEAFOLE_INCLUDE_INSTALLER:-1}" = "1" ]; then
+	install_installer_runtime || warn "Failed to install installer runtime tools (continuing)"
+fi
 
 
 # Validate required executables exist in initramfs.

@@ -96,11 +96,18 @@ do_shutdown() {
 
 parse_cmdline() {
 	LEAFOLE_PERSIST=""
+	LEAFOLE_ROOT=""
+	LEAFOLE_ROOTWAIT=""
+	LEAFOLE_RW="rw"
 	[ -r /proc/cmdline ] || return 0
 	_cmdline="$(cat /proc/cmdline 2>/dev/null || true)"
 	for _p in $_cmdline; do
 		case "$_p" in
 			leafole.persist=*) LEAFOLE_PERSIST="${_p#leafole.persist=}" ;;
+			root=*) LEAFOLE_ROOT="${_p#root=}" ;;
+			rootwait) LEAFOLE_ROOTWAIT=1 ;;
+			rw) LEAFOLE_RW="rw" ;;
+			ro) LEAFOLE_RW="ro" ;;
 		esac
 	done
 }
@@ -185,6 +192,108 @@ mount_fs devpts devpts /dev/pts "gid=5,mode=620,ptmxmode=666" 2>/dev/null && \
 	leafole_status ok "Mounted /dev/pts" || true
 [ -e /dev/ptmx ] || ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null || true
 mount_fs tmpfs tmpfs /tmp "mode=1777" 2>/dev/null || true
+
+# Installed-system boot: if root= is provided, mount real rootfs and switch_root.
+# This keeps ISO/live boot unchanged (no root= => no-op).
+resolve_root_dev() {
+	_spec="$1"
+	_dev=""
+	case "$_spec" in
+		UUID=*) _v="${_spec#UUID=}"; _dev="$(blkid -U "$_v" 2>/dev/null || true)" ;;
+		LABEL=*) _v="${_spec#LABEL=}"; _dev="$(blkid -L "$_v" 2>/dev/null || true)" ;;
+		/dev/*) _dev="$_spec" ;;
+		*) _dev="$(_spec)" ;; # unreachable
+	esac
+	[ -n "$_dev" ] && printf '%s' "$_dev"
+}
+
+boot_from_disk() {
+	_spec="$1"
+	[ -n "$_spec" ] || return 0
+
+	# Avoid loop: if we're already on a real root filesystem (installed system), do not switch again.
+	_rootfstype="$(awk '$2=="/" {print $3; exit}' /proc/mounts 2>/dev/null || true)"
+	case "$_rootfstype" in
+		rootfs|tmpfs|"") : ;; # likely initramfs/live -> allow handoff
+		*) leafole_status ok "Real root already mounted ($_rootfstype); skipping switch_root"; return 0 ;;
+	esac
+
+	leafole_status wait "Installed root requested: $_spec"
+
+	_tries=1
+	[ "${LEAFOLE_ROOTWAIT:-}" = "1" ] && _tries=20
+	_i=0
+	_dev=""
+	while [ "$_i" -lt "$_tries" ]; do
+		_dev="$(resolve_root_dev "$_spec" || true)"
+		[ -n "$_dev" ] && [ -b "$_dev" ] && break
+		_i=$((_i + 1))
+		[ "$_tries" -gt 1 ] && sleep 1
+	done
+
+	if [ -z "$_dev" ] || [ ! -b "$_dev" ]; then
+		leafole_status fail "Root device not found: $_spec (continuing in live/initramfs mode)"
+		return 0
+	fi
+
+	mkdir -p /newroot 2>/dev/null || true
+	_mntopts="${LEAFOLE_RW:-rw}"
+	if ! mount -o "$_mntopts" "$_dev" /newroot 2>/dev/null; then
+		leafole_status fail "Failed to mount root $_dev (continuing in live/initramfs mode)"
+		return 0
+	fi
+
+	if [ ! -x /newroot/init ] && [ ! -x /newroot/sbin/init ] && [ ! -x /newroot/usr/bin/leafole-shell ]; then
+		leafole_status fail "Mounted $_dev but no LeafoleOS/init found (continuing in live mode)"
+		umount /newroot 2>/dev/null || true
+		return 0
+	fi
+
+	leafole_status ok "Mounted root $_dev at /newroot"
+	mkdir -p /newroot/proc /newroot/sys /newroot/dev /newroot/run 2>/dev/null || true
+
+	# Ensure init exists on target.
+	_init="/init"
+	if [ -x "/newroot/init" ]; then
+		_init="/init"
+	elif [ -x "/newroot/sbin/init" ]; then
+		_init="/sbin/init"
+	else
+		leafole_status fail "No /init or /sbin/init on installed root (falling back to live mode)"
+		umount /newroot 2>/dev/null || true
+		return 0
+	fi
+
+	if command -v switch_root >/dev/null 2>&1; then
+		leafole_status ok "Switching root to $_dev"
+		mount --move /proc /newroot/proc 2>/dev/null || mount -o bind /proc /newroot/proc 2>/dev/null || true
+		mount --move /sys  /newroot/sys  2>/dev/null || mount -o bind /sys  /newroot/sys  2>/dev/null || true
+		mount --move /dev  /newroot/dev  2>/dev/null || mount -o bind /dev  /newroot/dev  2>/dev/null || true
+		mount --move /run  /newroot/run  2>/dev/null || mount -o bind /run  /newroot/run  2>/dev/null || true
+		exec switch_root /newroot "$_init"
+		# If exec failed, try to recover mounts for live fallback.
+		mount --move /newroot/proc /proc 2>/dev/null || true
+		mount --move /newroot/sys /sys 2>/dev/null || true
+		mount --move /newroot/dev /dev 2>/dev/null || true
+		mount --move /newroot/run /run 2>/dev/null || true
+		umount /newroot 2>/dev/null || true
+		return 1
+	fi
+
+	# Fallback: chroot exec (keep mounts available)
+	leafole_status wait "switch_root unavailable, trying chroot handoff"
+	mount --bind /proc /newroot/proc 2>/dev/null || true
+	mount --bind /sys  /newroot/sys  2>/dev/null || true
+	mount --bind /dev  /newroot/dev  2>/dev/null || true
+	mount --bind /run  /newroot/run  2>/dev/null || true
+	exec chroot /newroot "$_init" <dev/console >dev/console 2>&1
+	return 1
+}
+
+if [ -n "${LEAFOLE_ROOT:-}" ]; then
+	boot_from_disk "$LEAFOLE_ROOT"
+	leafole_status fail "Disk boot handoff failed; continuing in live/initramfs mode"
+fi
 
 # Basic system setup.
 mkdir -p /run/lock /var/log 2>/dev/null || true

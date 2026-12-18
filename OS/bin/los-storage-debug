@@ -1,0 +1,87 @@
+#!/bin/sh
+# los-storage-debug - LeafoleOS storage detection diagnostic (read-only)
+set -eu
+
+echo "LeafoleOS storage debug"
+echo "======================="
+echo "date: $(date 2>/dev/null || true)"
+echo "kernel: $(uname -a 2>/dev/null || true)"
+echo "cmdline: $(cat /proc/cmdline 2>/dev/null || true)"
+echo ""
+
+echo "== /sys/block =="
+if [ -d /sys/block ]; then
+	for d in /sys/block/*; do
+		[ -e "$d" ] || continue
+		n="$(basename "$d")"
+		sz="$(cat "$d/size" 2>/dev/null || echo '?')"
+		rem="$(cat "$d/removable" 2>/dev/null || echo '?')"
+		model=""
+		[ -r "$d/device/model" ] && model="$(tr -d '\000' < "$d/device/model" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+		printf '  %s size=%s removable=%s model=%s\n' "$n" "$sz" "$rem" "${model:-}"
+	done
+else
+	echo "  /sys/block missing"
+fi
+
+echo ""
+echo "== /proc/partitions =="
+cat /proc/partitions 2>/dev/null || echo "  unavailable"
+
+echo ""
+echo "== /dev block nodes =="
+ls -l /dev/sd* /dev/hd* /dev/vd* /dev/nvme* /dev/mmcblk* /dev/sr* 2>/dev/null || echo "  (none matching common patterns)"
+
+echo ""
+echo "== lsblk =="
+if command -v lsblk >/dev/null 2>&1; then
+	lsblk -o NAME,PATH,SIZE,TYPE,FSTYPE,MODEL,TRAN 2>/dev/null || lsblk 2>/dev/null || true
+else
+	echo "  lsblk not found"
+fi
+
+echo ""
+echo "== blkid =="
+if command -v blkid >/dev/null 2>&1; then
+	blkid 2>/dev/null || echo "  (no results)"
+else
+	echo "  blkid not found"
+fi
+
+echo ""
+echo "== PCI storage controllers =="
+if [ -d /sys/bus/pci/devices ]; then
+	for d in /sys/bus/pci/devices/*; do
+		[ -e "$d/class" ] || continue
+		class="$(cat "$d/class" 2>/dev/null || true)"
+		case "$class" in 0x01*|0x08*|0x0c03*) ;; *) continue ;; esac
+		vendor="$(cat "$d/vendor" 2>/dev/null || true)"
+		device="$(cat "$d/device" 2>/dev/null || true)"
+		driver="$(basename "$(readlink -f "$d/driver" 2>/dev/null)" 2>/dev/null || echo none)"
+		echo "  $(basename "$d") class=$class vendor=$vendor device=$device driver=$driver"
+	done
+else
+	echo "  /sys/bus/pci/devices missing"
+fi
+
+echo ""
+echo "== Loaded modules =="
+if [ -r /proc/modules ]; then
+	grep -E '^(ahci|libahci|ata_piix|libata|sd_mod|sr_mod|cdrom|nvme|nvme_core|usb_storage|uas|xhci_hcd|ehci_hcd|ohci_hcd|uhci_hcd|virtio_blk|virtio_pci|virtio_scsi|mmc_block|sdhci|sdhci_pci)' /proc/modules 2>/dev/null || echo "  (no matching storage modules listed; may be builtin)"
+else
+	echo "  /proc/modules unavailable (common when all builtin)"
+fi
+
+echo ""
+echo "== Storage-related dmesg =="
+if command -v dmesg >/dev/null 2>&1; then
+	dmesg 2>/dev/null | grep -iE 'ahci|ata[0-9]|sata|scsi|sd[a-z]|nvme|usb-storage|xhci|ehci|virtio_blk|vd[a-z]|mmc|blk|partition|error|fail' | tail -n 60 || echo "  (no matches)"
+else
+	echo "  dmesg not found"
+fi
+
+echo ""
+echo "== Tool availability =="
+for t in lsblk blkid fdisk sfdisk parted mkfs.ext4 mkswap e2fsck rsync grub-install mount umount findmnt udevadm mdev modprobe insmod; do
+	if command -v "$t" >/dev/null 2>&1; then echo "  ok $t"; else echo "  missing $t"; fi
+done

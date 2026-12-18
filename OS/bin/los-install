@@ -1,0 +1,745 @@
+#!/bin/sh
+# los-install - LeafoleOS official installer (TUI)
+# Installs LeafoleOS to a disk. Destructive operations require explicit confirmation.
+set -eu
+
+VERSION="0.5.1-dev"
+PROG="los-install"
+LOG="/run/los-install.log"
+TARGET="/mnt/los-target"
+BOOT_SRC=""
+
+# Defaults (user-configurable in TUI)
+DISK=""
+HOSTNAME_NEW="leafoleos"
+ROOT_PASS=""
+USER_NAME=""
+USER_PASS=""
+SWAP_SIZE_MIB="1024"
+MODE="guided" # guided|manual
+CONFIRMED="NO"
+
+mkdir -p /run 2>/dev/null || true
+: > "$LOG" 2>/dev/null || LOG="/tmp/los-install.log"
+
+log() { printf '%s %s\n' "$(date '+%H:%M:%S' 2>/dev/null || echo now)" "$*" >> "$LOG" 2>/dev/null || true; }
+msg() { printf '%s\n' "$*"; log "MSG: $*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; log "WARN: $*"; }
+err() { printf '[ERROR] %s\n' "$*" >&2; log "ERROR: $*"; }
+die() { err "$*"; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+pause() { printf '\nPress Enter to continue...'; read -r _ || true; }
+
+clear_screen() { if command -v clear >/dev/null 2>&1; then clear; else printf '\033c'; fi; }
+
+banner() {
+	clear_screen
+	cat <<'B'
+  _                 __      _       ___  ____  
+ | |    ___  __ _ / _| ___ | | ___ / _ \/ ___| 
+ | |   / _ \/ _` | |_ / _ \| |/ _ \ | | \___ \ 
+ | |__|  __/ (_| |  _| (_) | |  __/ |_| |___) |
+ |_____\___|\__,_|_|  \___/|_|\___|\___/|____/ 
+
+ LeafoleOS Installer (los-install)
+B
+	echo " Version: $VERSION"
+	echo " Log: $LOG"
+	echo "------------------------------------------------------------"
+}
+
+need_root() { [ "$(id -u 2>/dev/null || echo 1)" -eq 0 ] || die "Run as root."; }
+
+check_reqs() {
+	local missing="" c
+	for c in sh mount umount blkid sfdisk mkfs.ext4; do
+		have "$c" || missing="$missing $c"
+	done
+	# lsblk is preferred but not mandatory (we have /sys/block fallback)
+	if ! have lsblk; then warn "lsblk not found; using /sys/block fallback"; fi
+	if ! have grub-install; then missing="$missing grub-install"; fi
+	if ! have rsync && ! have cp; then missing="$missing rsync/cp"; fi
+	if [ -n "$missing" ]; then
+		err "Missing required tools:$missing"
+		err "The installer runtime may be incomplete in this image."
+		return 1
+	fi
+	if [ ! -d /sys/block ]; then err "/sys/block not available."; return 1; fi
+	return 0
+}
+
+disk_size_human() {
+	local name="$1" bytes="" sectors="" ssize=""
+	# prefer /sys/block size (512-byte sectors)
+	if [ -r "/sys/block/$name/size" ]; then
+		sectors="$(cat "/sys/block/$name/size" 2>/dev/null || true)"
+		ssize="$(cat "/sys/block/$name/queue/logical_block_size" 2>/dev/null || echo 512)"
+		case "$sectors" in ''|*[!0-9]*) sectors="" ;; esac
+		case "$ssize" in ''|*[!0-9]*) ssize=512 ;; esac
+		if [ -n "$sectors" ]; then bytes=$((sectors * ssize)); fi
+	fi
+	if [ -n "$bytes" ]; then
+		awk -v b="$bytes" 'BEGIN{
+			if (b>=1073741824) printf "%.1fG", b/1073741824;
+			else if (b>=1048576) printf "%.0fM", b/1048576;
+			else printf "%dB", b;
+		}'
+		return 0
+	fi
+	echo "?"
+}
+
+disk_model() {
+	local name="$1" model=""
+	if [ -r "/sys/block/$name/device/model" ]; then
+		model="$(tr -d '\000' < "/sys/block/$name/device/model" 2>/dev/null | sed 's/^ *//;s/ *$//')"
+	fi
+	[ -n "$model" ] && printf '%s' "$model" || printf 'disk'
+}
+
+is_installable_disk() {
+	local name="$1" base
+	base="$(basename "$name")"
+	case "$base" in
+		loop*|ram*|fd*|sr*|zram*|dm-*|md*) return 1 ;;
+	esac
+	# must be a whole disk in /sys/block
+	[ -d "/sys/block/$base" ] || return 1
+	# skip removable CDROMs
+	if [ -r "/sys/block/$base/removable" ]; then
+		rem="$(cat "/sys/block/$base/removable" 2>/dev/null || echo 0)"
+		# allow removable USB disks (sd*) but skip cdrom (sr already filtered)
+		:
+	fi
+	# skip zero-size
+	if [ -r "/sys/block/$base/size" ]; then
+		sz="$(cat "/sys/block/$base/size" 2>/dev/null || echo 0)"
+		case "$sz" in 0|'' ) return 1 ;; esac
+	fi
+	return 0
+}
+
+ls_disks() {
+	# Multi-source detection: /sys/block primary, lsblk/proc/partitions as fallback.
+	# Output: /dev/name<TAB>size<TAB>model
+	local name dev size model line _dev _size _type _namebase seenf
+	seenf="$(mktemp /tmp/los-disks.XXXXXX 2>/dev/null || echo /tmp/los-disks.$$)"
+	: > "$seenf" 2>/dev/null || true
+	for p in /sys/block/*; do
+		[ -e "$p" ] || continue
+		name="$(basename "$p")"
+		is_installable_disk "$name" || continue
+		dev="/dev/$name"
+		size="$(disk_size_human "$name")"
+		model="$(disk_model "$name")"
+		grep -Fqx "$dev" "$seenf" 2>/dev/null && continue
+		echo "$dev" >> "$seenf"
+		printf '%s\t%s\t%s\n' "$dev" "$size" "$model"
+	done
+	if have lsblk; then
+		lsblk -dpno NAME,SIZE,MODEL,TYPE 2>/dev/null | while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			_dev="$(echo "$line" | awk '{print $1}')"
+			_type="$(echo "$line" | awk '{print $NF}')"
+			_namebase="$(basename "$_dev" 2>/dev/null || echo "")"
+			case "$_type" in disk) ;; *) continue ;; esac
+			case "$_namebase" in sr*|loop*|ram*|fd*|zram*|dm-*|md*) continue ;; esac
+			grep -Fqx "$_dev" "$seenf" 2>/dev/null && continue
+			[ -b "$_dev" ] || [ -d "/sys/block/$_namebase" ] || continue
+			_size="$(disk_size_human "$_namebase")"; _model="$(disk_model "$_namebase")"
+			echo "$_dev" >> "$seenf"
+			printf '%s\t%s\t%s\n' "$_dev" "$_size" "$_model"
+		done
+	fi
+	if [ -r /proc/partitions ]; then
+		awk 'NR>2 && $4!="" {print $4}' /proc/partitions 2>/dev/null | while IFS= read -r name; do
+			[ -n "$name" ] || continue
+			case "$name" in sd[a-z]|vd[a-z]|hd[a-z]|xvd[a-z]|nvme*n[0-9]|mmcblk[0-9]) ;; *) continue ;; esac
+			is_installable_disk "$name" || continue
+			dev="/dev/$name"
+			grep -Fqx "$dev" "$seenf" 2>/dev/null && continue
+			[ -b "$dev" ] || [ -d "/sys/block/$name" ] || continue
+			echo "$dev" >> "$seenf"
+			printf '%s\t%s\t%s\n' "$dev" "$(disk_size_human "$name")" "$(disk_model "$name")"
+		done
+	fi
+	rm -f "$seenf" 2>/dev/null || true
+}
+
+disks_found_count() {
+	ls_disks | sed '/^$/d' | wc -l | tr -d ' '
+}
+
+disk_menu() {
+	local i=1 line dev size model
+	ls_disks | while IFS="$(printf '\t')" read -r dev size model; do
+		[ -n "$dev" ] || continue
+		printf '  %s) %-12s  %-8s  %s\n' "$i" "$dev" "$size" "$model"
+		i=$((i+1))
+	done
+}
+
+no_disks_help() {
+	echo "No installable disks were detected."
+	echo ""
+	echo "Possible causes:"
+	echo "  - No disk attached to the VM/machine"
+	echo "  - Storage controller driver missing from kernel (e.g. NVMe/USB/virtio-scsi)"
+	echo "  - /sys not mounted or devtmpfs not active"
+	echo "  - Device nodes not created in /dev"
+	echo "  - Disk is filtered (loop/ram/sr/cdrom)"
+	echo ""
+	echo "Diagnostics:"
+	echo "  ls /sys/block 2>/dev/null"
+	echo "  cat /proc/partitions 2>/dev/null"
+	echo "  lsblk 2>/dev/null"
+	echo "  dmesg | grep -iE 'nvme|ahci|ata|scsi|usb|virtio|blk|mmc|error' | tail -n 40"
+	echo "  los-storage-debug   (if available)"
+}
+
+pick_disk() {
+	banner
+	echo "Available disks:"
+	echo ""
+	local count
+	count="$(disks_found_count)"
+	if [ "${count:-0}" -eq 0 ] 2>/dev/null; then
+		no_disks_help
+		echo ""
+		printf "Press Enter to return..."; read -r _ || true
+		return 1
+	fi
+	disk_menu
+	echo ""
+	echo "  0) Cancel"
+	echo ""
+	printf "Select disk number: "
+	read -r n || return 1
+	[ "$n" = "0" ] && return 1
+	[ -n "$n" ] || return 1
+	case "$n" in *[!0-9]*) err "Invalid selection."; pause; return 1 ;; esac
+	local sel
+	sel="$(ls_disks | sed -n "${n}p" | awk -F'\t' '{print $1}')"
+	[ -n "$sel" ] || { err "Invalid selection."; pause; return 1; }
+	case "$sel" in /dev/*) ;; *) err "Invalid disk: $sel"; pause; return 1 ;; esac
+	if [ ! -b "$sel" ] && [ ! -d "/sys/block/$(basename "$sel")" ]; then
+		err "Not a valid block device: $sel"; pause; return 1
+	fi
+	DISK="$sel"
+	msg "Selected disk: $DISK"
+	return 0
+}
+
+confirm_destructive() {
+	banner
+	echo "DESTRUCTIVE OPERATION CONFIRMATION"
+	echo ""
+	echo "Target disk: $DISK"
+	lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT "$DISK" 2>/dev/null || true
+	echo ""
+	echo "This will ERASE partition table/data on $DISK."
+	echo "The ISO/live media will NOT be modified by this action."
+	echo ""
+	printf "Type ERASE to continue: "
+	read -r a || return 1
+	[ "$a" = "ERASE" ] || { warn "Cancelled (confirmation not matched)."; return 1; }
+	printf "Type the disk path (%s) to confirm: " "$DISK"
+	read -r b || return 1
+	[ "$b" = "$DISK" ] || { warn "Cancelled (disk path mismatch)."; return 1; }
+	CONFIRMED="YES"
+	return 0
+}
+
+detect_boot_mode() {
+	if [ -d /sys/firmware/efi ]; then echo "uefi"; else echo "bios"; fi
+}
+
+find_boot_source() {
+	# Find source containing /boot/bzImage and /boot/initramfs.cpio.gz
+	local cand
+	for cand in /run/boot-media /mnt/boot-media /media/cdrom /cdrom; do
+		if [ -f "$cand/boot/bzImage" ] && [ -f "$cand/boot/initramfs.cpio.gz" ]; then
+			echo "$cand"; return 0
+		fi
+	done
+	# Try mounted devices
+	if have findmnt; then
+		cand="$(findmnt -rn -o TARGET -S LABEL=LEAFOLEOS 2>/dev/null || true)"
+		if [ -n "$cand" ] && [ -f "$cand/boot/bzImage" ]; then echo "$cand"; return 0; fi
+	fi
+	# Try to mount ISO-labeled device read-only
+	local dev mnt=/run/los-bootsrc
+	mkdir -p "$mnt" 2>/dev/null || true
+	for dev in /dev/sr0 /dev/sr1 /dev/cdrom /dev/disk/by-label/LEAFOLEOS; do
+		[ -e "$dev" ] || continue
+		mount -o ro "$dev" "$mnt" 2>/dev/null || true
+		if [ -f "$mnt/boot/bzImage" ] && [ -f "$mnt/boot/initramfs.cpio.gz" ]; then
+			echo "$mnt"; return 0
+		fi
+		umount "$mnt" 2>/dev/null || true
+	done
+	# Last resort: current root if files exist
+	if [ -f /boot/bzImage ] && [ -f /boot/initramfs.cpio.gz ]; then echo "/"; return 0; fi
+	return 1
+}
+
+part_path() {
+	# prints partition path for disk + number
+	case "$1" in
+		*nvme*|*mmcblk*|*loop*) echo "${1}p${2}" ;;
+		*) echo "${1}${2}" ;;
+	esac
+}
+
+unmount_disk() {
+	local p
+	for p in $(lsblk -lnpo NAME "$DISK" 2>/dev/null | tac); do
+		umount "$p" 2>/dev/null || true
+		swapoff "$p" 2>/dev/null || true
+	done
+	umount "$TARGET" 2>/dev/null || true
+}
+
+partition_disk() {
+	local bootmode="$1"
+	[ "$CONFIRMED" = "YES" ] || die "Internal: partitioning without confirmation"
+	unmount_disk
+	msg "Partitioning $DISK (MBR, BIOS)..."
+	# Simple MBR layout: p1 root, p2 swap
+	if [ "$SWAP_SIZE_MIB" -gt 0 ] 2>/dev/null; then
+		sfdisk --wipe always --wipe-partitions always "$DISK" >>"$LOG" 2>&1 <<EOF
+label: dos
+unit: sectors
+sector-size: 512
+
+, -${SWAP_SIZE_MIB}M, L, *
+,, S
+EOF
+	else
+		sfdisk --wipe always --wipe-partitions always "$DISK" >>"$LOG" 2>&1 <<EOF
+label: dos
+unit: sectors
+sector-size: 512
+
+,, L, *
+EOF
+	fi
+	blockdev --rereadpt "$DISK" 2>/dev/null || true
+	sleep 1
+}
+
+format_partitions() {
+	ROOT_PART="$(part_path "$DISK" 1)"
+	SWAP_PART=""
+	[ "$SWAP_SIZE_MIB" -gt 0 ] 2>/dev/null && SWAP_PART="$(part_path "$DISK" 2)" || true
+	[ -b "$ROOT_PART" ] || die "Root partition not found: $ROOT_PART"
+	msg "Formatting root: $ROOT_PART (ext4)"
+	mkfs.ext4 -F -L LEAFOLE_ROOT "$ROOT_PART" >>"$LOG" 2>&1
+	if [ -n "$SWAP_PART" ] && [ -b "$SWAP_PART" ]; then
+		msg "Formatting swap: $SWAP_PART"
+		mkswap -L LEAFOLE_SWAP "$SWAP_PART" >>"$LOG" 2>&1 || warn "mkswap failed (continuing without swap)"
+	fi
+}
+
+mount_target() {
+	mkdir -p "$TARGET"
+	mount "$ROOT_PART" "$TARGET" >>"$LOG" 2>&1 || die "Failed to mount $ROOT_PART"
+	mkdir -p "$TARGET/boot" "$TARGET/proc" "$TARGET/sys" "$TARGET/dev" "$TARGET/run" "$TARGET/tmp" "$TARGET/mnt"
+}
+
+copy_system() {
+	msg "Copying LeafoleOS system to disk..."
+	if have rsync; then
+		rsync -aHAX --info=progress2 \
+			--exclude='/proc/*' --exclude='/sys/*' --exclude='/dev/*' \
+			--exclude='/run/*' --exclude='/tmp/*' --exclude='/mnt/*' \
+			--exclude='/media/*' --exclude='/lost+found' \
+			/ "$TARGET/" >>"$LOG" 2>&1
+	else
+		# cp -a fallback (best effort)
+		( cd / && tar --one-file-system \
+			--exclude='./proc/*' --exclude='./sys/*' --exclude='./dev/*' \
+			--exclude='./run/*' --exclude='./tmp/*' --exclude='./mnt/*' \
+			--exclude='./media/*' -cf - . ) | ( cd "$TARGET" && tar xf - ) >>"$LOG" 2>&1
+	fi
+	# Ensure essential dirs
+	mkdir -p "$TARGET/proc" "$TARGET/sys" "$TARGET/dev" "$TARGET/run" "$TARGET/tmp" "$TARGET/mnt" "$TARGET/root" "$TARGET/home" "$TARGET/var/log"
+	chmod 1777 "$TARGET/tmp" 2>/dev/null || true
+}
+
+install_boot_files() {
+	msg "Installing kernel and initramfs to target..."
+	mkdir -p "$TARGET/boot"
+	BOOT_SRC="$(find_boot_source || true)"
+	if [ -z "$BOOT_SRC" ]; then
+		err "Could not find boot source (bzImage/initramfs.cpio.gz)."
+		err "Mount the LeafoleOS ISO/CDROM and ensure /boot/bzImage exists."
+		return 1
+	fi
+	log "Boot source: $BOOT_SRC"
+	cp -f "$BOOT_SRC/boot/bzImage" "$TARGET/boot/bzImage"
+	cp -f "$BOOT_SRC/boot/initramfs.cpio.gz" "$TARGET/boot/initramfs.cpio.gz"
+	[ -s "$TARGET/boot/bzImage" ] || die "Kernel copy failed"
+	[ -s "$TARGET/boot/initramfs.cpio.gz" ] || die "Initramfs copy failed"
+	ok_msg "Boot files installed"
+}
+
+ok_msg() { printf '[ OK ] %s\n' "$*"; log "OK: $*"; }
+
+write_fstab() {
+	msg "Writing /etc/fstab..."
+	local root_uuid swap_uuid
+	root_uuid="$(blkid -s UUID -o value "$ROOT_PART" 2>/dev/null || true)"
+	swap_uuid=""
+	[ -n "$SWAP_PART" ] && [ -b "$SWAP_PART" ] && swap_uuid="$(blkid -s UUID -o value "$SWAP_PART" 2>/dev/null || true)"
+	{
+		echo "# /etc/fstab - LeafoleOS"
+		if [ -n "$root_uuid" ]; then
+			echo "UUID=$root_uuid  /      ext4  defaults  0 1"
+		else
+			echo "$ROOT_PART  /      ext4  defaults  0 1"
+		fi
+		if [ -n "$swap_uuid" ]; then
+			echo "UUID=$swap_uuid  none   swap  sw        0 0"
+		elif [ -n "$SWAP_PART" ] && [ -b "$SWAP_PART" ]; then
+			echo "$SWAP_PART  none   swap  sw        0 0"
+		fi
+		echo "proc  /proc proc  defaults  0 0"
+		echo "sysfs /sys  sysfs defaults  0 0"
+		echo "devtmpfs /dev devtmpfs defaults 0 0"
+		echo "tmpfs /run  tmpfs defaults  0 0"
+		echo "tmpfs /tmp  tmpfs mode=1777 0 0"
+	} > "$TARGET/etc/fstab"
+}
+
+configure_system() {
+	msg "Configuring installed system..."
+	# hostname
+	echo "$HOSTNAME_NEW" > "$TARGET/etc/hostname"
+	cat > "$TARGET/etc/hosts" <<EOF
+127.0.0.1	localhost $HOSTNAME_NEW
+::1		localhost ip6-localhost ip6-loopback
+EOF
+
+	# Ensure init path
+	[ -x "$TARGET/init" ] || { err "Target missing /init"; return 1; }
+	mkdir -p "$TARGET/sbin"
+	ln -sf ../init "$TARGET/sbin/init" 2>/dev/null || cp -f "$TARGET/init" "$TARGET/sbin/init" 2>/dev/null || true
+
+	# root password
+	if [ -n "$ROOT_PASS" ]; then
+		if have chpasswd && [ -f "$TARGET/etc/passwd" ]; then
+			# set in target passwd/shadow minimally
+			if [ -f "$TARGET/etc/shadow" ]; then
+				# simple: use chpasswd --root if supported, else openssl/passwd fallback
+				if chpasswd --help 2>&1 | grep -q -- '--root'; then
+					printf 'root:%s\n' "$ROOT_PASS" | chpasswd --root "$TARGET" >>"$LOG" 2>&1 || true
+				fi
+			fi
+			# fallback: write shadow entry using busybox passwd? best-effort
+			if ! grep -q '^root:[^*:!]' "$TARGET/etc/shadow" 2>/dev/null; then
+				_hash=""
+				if have openssl; then _hash="$(openssl passwd -6 "$ROOT_PASS" 2>/dev/null || true)"; fi
+				if [ -n "$_hash" ]; then
+					if [ -f "$TARGET/etc/shadow" ]; then
+						grep -v '^root:' "$TARGET/etc/shadow" > "$TARGET/etc/shadow.tmp" 2>/dev/null || true
+						printf 'root:%s:20000:0:99999:7:::\n' "$_hash" > "$TARGET/etc/shadow"
+						cat "$TARGET/etc/shadow.tmp" >> "$TARGET/etc/shadow" 2>/dev/null || true
+						rm -f "$TARGET/etc/shadow.tmp"
+					else
+						printf 'root:%s:20000:0:99999:7:::\n' "$_hash" > "$TARGET/etc/shadow"
+						chmod 600 "$TARGET/etc/shadow"
+					fi
+				else
+					warn "Could not hash root password (openssl/chpasswd unavailable). Root may have no password."
+				fi
+			fi
+		fi
+	else
+		warn "No root password set (you can set one after boot with passwd if available)."
+	fi
+
+	# create user (minimal)
+	if [ -n "$USER_NAME" ]; then
+		mkdir -p "$TARGET/home/$USER_NAME"
+		if ! grep -q "^$USER_NAME:" "$TARGET/etc/passwd" 2>/dev/null; then
+			echo "$USER_NAME:x:1000:1000:$USER_NAME:/home/$USER_NAME:/usr/bin/leafole-shell" >> "$TARGET/etc/passwd"
+		fi
+		if ! grep -q "^$USER_NAME:" "$TARGET/etc/group" 2>/dev/null; then
+			echo "$USER_NAME:x:1000:" >> "$TARGET/etc/group"
+		fi
+		chown -R 1000:1000 "$TARGET/home/$USER_NAME" 2>/dev/null || true
+		if [ -n "$USER_PASS" ]; then
+			_hash=""
+			if have openssl; then _hash="$(openssl passwd -6 "$USER_PASS" 2>/dev/null || true)"; fi
+			if [ -n "$_hash" ]; then
+				touch "$TARGET/etc/shadow"; chmod 600 "$TARGET/etc/shadow"
+				grep -v "^$USER_NAME:" "$TARGET/etc/shadow" > "$TARGET/etc/shadow.tmp" 2>/dev/null || true
+				printf '%s:%s:20000:0:99999:7:::\n' "$USER_NAME" "$_hash" > "$TARGET/etc/shadow"
+				cat "$TARGET/etc/shadow.tmp" >> "$TARGET/etc/shadow" 2>/dev/null || true
+				rm -f "$TARGET/etc/shadow.tmp"
+			fi
+		fi
+	fi
+
+	# persist network config location
+	mkdir -p "$TARGET/etc/leafole" "$TARGET/var/log"
+}
+
+install_bootloader() {
+	msg "Installing GRUB bootloader (BIOS/i386-pc) to $DISK..."
+	local root_uuid
+	root_uuid="$(blkid -s UUID -o value "$ROOT_PART" 2>/dev/null || true)"
+	[ -n "$root_uuid" ] || warn "Could not determine root UUID; falling back to device path"
+
+	mkdir -p "$TARGET/boot/grub"
+	local rootref
+	if [ -n "$root_uuid" ]; then rootref="root=UUID=$root_uuid"; else rootref="root=$ROOT_PART"; fi
+
+	cat > "$TARGET/boot/grub/grub.cfg" <<GRUB
+set default=0
+set timeout=5
+
+serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
+terminal_input console serial
+terminal_output console serial
+
+menuentry "LeafoleOS (installed)" {
+    search --no-floppy --fs-uuid --set=root ${root_uuid}
+    echo "Loading LeafoleOS kernel..."
+    linux /boot/bzImage ${rootref} rw console=tty0 earlycon=uart,io,0x3f8,115200 loglevel=4 rootwait
+    echo "Loading LeafoleOS initramfs..."
+    initrd /boot/initramfs.cpio.gz
+}
+
+menuentry "LeafoleOS (installed, verbose)" {
+    search --no-floppy --fs-uuid --set=root ${root_uuid}
+    echo "Loading LeafoleOS kernel..."
+    linux /boot/bzImage ${rootref} rw console=tty0 earlycon=uart,io,0x3f8,115200 ignore_loglevel loglevel=8 rootwait
+    echo "Loading LeafoleOS initramfs..."
+    initrd /boot/initramfs.cpio.gz
+}
+GRUB
+
+	# If UUID missing, write simpler config
+	if [ -z "$root_uuid" ]; then
+		cat > "$TARGET/boot/grub/grub.cfg" <<GRUB
+set default=0
+set timeout=5
+menuentry "LeafoleOS (installed)" {
+    linux /boot/bzImage ${rootref} rw console=tty0 loglevel=4 rootwait
+    initrd /boot/initramfs.cpio.gz
+}
+GRUB
+	fi
+
+	# Install GRUB to disk MBR
+	if ! have grub-install; then
+		err "grub-install not found. Bootloader not installed."
+		return 1
+	fi
+
+	# grub-install needs /dev, /proc mounted in chroot-like context sometimes
+	mount --bind /dev "$TARGET/dev" 2>/dev/null || true
+	mount --bind /proc "$TARGET/proc" 2>/dev/null || true
+	mount --bind /sys "$TARGET/sys" 2>/dev/null || true
+
+	local grub_ok=0
+	if grub-install --target=i386-pc --boot-directory="$TARGET/boot" "$DISK" >>"$LOG" 2>&1; then
+		grub_ok=1
+	else
+		warn "grub-install failed; trying grub-bios-setup fallback"
+		if have grub-bios-setup && [ -f "$TARGET/boot/grub/i386-pc/boot.img" ]; then
+			grub-bios-setup -d "$TARGET/boot/grub/i386-pc" "$DISK" >>"$LOG" 2>&1 && grub_ok=1 || true
+		fi
+	fi
+
+	umount "$TARGET/sys" 2>/dev/null || true
+	umount "$TARGET/proc" 2>/dev/null || true
+	umount "$TARGET/dev" 2>/dev/null || true
+
+	[ "$grub_ok" -eq 1 ] || die "GRUB installation failed. See $LOG"
+	ok_msg "GRUB installed to $DISK"
+}
+
+verify_install() {
+	msg "Verifying installation..."
+	local errs=0
+	for f in "$TARGET/boot/bzImage" "$TARGET/boot/initramfs.cpio.gz" "$TARGET/boot/grub/grub.cfg" "$TARGET/etc/fstab" "$TARGET/init" "$TARGET/usr/bin/leafole-shell"; do
+		if [ -e "$f" ]; then ok_msg "present: ${f#$TARGET}"; else err "missing: ${f#$TARGET}"; errs=$((errs+1)); fi
+	done
+	if [ -x "$TARGET/sbin/init" ] || [ -L "$TARGET/sbin/init" ]; then ok_msg "present: /sbin/init"; else err "missing: /sbin/init"; errs=$((errs+1)); fi
+	if [ "$errs" -gt 0 ]; then
+		err "Verification found $errs issue(s)."
+		return 1
+	fi
+	ok_msg "Verification passed"
+	return 0
+}
+
+summary() {
+	banner
+	echo "Installation summary"
+	echo "--------------------"
+	echo " Disk:        $DISK"
+	echo " Root part:   ${ROOT_PART:-}"
+	echo " Swap part:   ${SWAP_PART:-(none)}"
+	echo " Hostname:    $HOSTNAME_NEW"
+	echo " User:        ${USER_NAME:-(none)}"
+	echo " Root pass:   $( [ -n "$ROOT_PASS" ] && echo set || echo not-set )"
+	echo " Boot mode:   $(detect_boot_mode) (installer uses BIOS GRUB target)"
+	echo " Boot source: ${BOOT_SRC:-unknown}"
+	echo " Log:         $LOG"
+	echo ""
+}
+
+run_install() {
+	need_root
+	check_reqs || { pause; return 1; }
+	[ -n "$DISK" ] || { err "No disk selected."; pause; return 1; }
+	[ -b "$DISK" ] || { err "Selected disk is not a block device: $DISK"; pause; return 1; }
+
+	local bm
+	bm="$(detect_boot_mode)"
+	if [ "$bm" = "uefi" ]; then
+		warn "UEFI environment detected. This installer currently installs BIOS (i386-pc) GRUB."
+		warn "It may not boot on pure UEFI systems without BIOS/CSM."
+		printf "Continue anyway? (yes/no): "
+		read -r _yn || return 1
+		[ "$_yn" = "yes" ] || return 1
+	fi
+
+	confirm_destructive || { pause; return 1; }
+	summary
+	printf "Proceed with installation now? (yes/no): "
+	read -r go || return 1
+	[ "$go" = "yes" ] || { warn "Installation cancelled."; pause; return 1; }
+
+	partition_disk "$bm"
+	format_partitions
+	mount_target
+	copy_system
+	install_boot_files || { err "Boot file installation failed."; pause; return 1; }
+	write_fstab
+	configure_system
+	install_bootloader
+	sync
+	verify_install || { err "Installation incomplete/invalid."; err "System left mounted at $TARGET for inspection. See $LOG"; pause; return 1; }
+	sync
+	msg "Installation completed successfully."
+	echo ""
+	echo "Next steps:"
+	echo "  1. Review log: $LOG"
+	echo "  2. Reboot: reboot"
+	echo "  3. Remove ISO/CDROM so the system boots from disk."
+	echo ""
+	pause
+}
+
+settings_menu() {
+	while true; do
+		banner
+		echo "Settings"
+		echo "--------"
+		echo " 1) Hostname:      $HOSTNAME_NEW"
+		echo " 2) Root password: $( [ -n "$ROOT_PASS" ] && echo '(set)' || echo '(not set)' )"
+		echo " 3) User name:     ${USER_NAME:-(none)}"
+		echo " 4) User password: $( [ -n "$USER_PASS" ] && echo '(set)' || echo '(not set)' )"
+		echo " 5) Swap size MiB: $SWAP_SIZE_MIB (0 disables)"
+		echo " 0) Back"
+		echo ""
+		printf "Choice: "
+		read -r c || return 0
+		case "$c" in
+			1) printf "Hostname: "; read -r v || true; [ -n "$v" ] && HOSTNAME_NEW="$v" ;;
+			2) printf "Root password: "; stty -echo 2>/dev/null || true; read -r v || true; stty echo 2>/dev/null || true; echo ""; [ -n "$v" ] && ROOT_PASS="$v" ;;
+			3) printf "User name (empty for none): "; read -r v || true; USER_NAME="$v" ;;
+			4) printf "User password: "; stty -echo 2>/dev/null || true; read -r v || true; stty echo 2>/dev/null || true; echo ""; USER_PASS="$v" ;;
+			5) printf "Swap size MiB (0 disables): "; read -r v || true; case "$v" in ''|*[!0-9]*) ;; *) SWAP_SIZE_MIB="$v" ;; esac ;;
+			0) return 0 ;;
+		esac
+	done
+}
+
+show_status() {
+	banner
+	echo "Status"
+	echo "------"
+	echo "Selected disk: ${DISK:-(none)}"
+	echo "Boot mode:     $(detect_boot_mode)"
+	echo "Boot source:   $(find_boot_source 2>/dev/null || echo 'NOT FOUND')"
+	echo ""
+	echo "Detected installable disks:"
+	ls_disks | while IFS="$(printf '	')" read -r dev size model; do
+		[ -n "$dev" ] || continue
+		printf '  %-12s %-8s %s
+' "$dev" "$size" "$model"
+	done
+	echo ""
+	echo "/sys/block:"
+	ls /sys/block 2>/dev/null || echo "  (unavailable)"
+	echo ""
+	echo "lsblk:"
+	lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINT,MODEL 2>/dev/null || echo "  (lsblk unavailable)"
+	echo ""
+	echo "Required tools:"
+	for c in sfdisk mkfs.ext4 mkswap rsync grub-install blkid lsblk e2fsck; do
+		if have "$c"; then echo "  [ok] $c"; else echo "  [missing] $c"; fi
+	done
+	echo ""
+	echo "Log: $LOG"
+	pause
+}
+
+main_menu() {
+	need_root
+	while true; do
+		banner
+		echo "Main menu"
+		echo "---------"
+		echo " 1) Select disk            (current: ${DISK:-(none)})"
+		echo " 2) Configure settings"
+		echo " 3) Check environment"
+		echo " 4) Install LeafoleOS to disk"
+		echo " 5) Shell (manual recovery/commands)"
+		echo " 0) Exit"
+		echo ""
+		printf "Choice: "
+		read -r c || exit 0
+		case "$c" in
+			1) pick_disk || true ;;
+			2) settings_menu ;;
+			3) show_status ;;
+			4) run_install ;;
+			5) echo "Type 'exit' to return to los-install."; sh || true ;;
+			0) echo "Bye."; exit 0 ;;
+			*) ;;
+		esac
+	done
+}
+
+usage() {
+	cat <<EOF
+$PROG - LeafoleOS official installer
+
+Usage:
+  $PROG
+  $PROG --help
+  $PROG --version
+
+Options:
+  --help      Show this help
+  --version   Show installer version
+
+Run without arguments to open the interactive TUI installer.
+EOF
+}
+
+case "${1:-}" in
+	--help|-h) usage; exit 0 ;;
+	--version|-V) echo "$PROG $VERSION"; exit 0 ;;
+	"") main_menu ;;
+	*) err "Unknown argument: $1"; usage; exit 2 ;;
+esac

@@ -1,0 +1,40 @@
+.TH LOS-INSTALL 8 "LeafoleOS 0.5.1" "LeafoleOS" "System Administration"
+.SH NAME
+los-install \- official LeafoleOS disk installer
+.SH SYNOPSIS
+.B los-install
+.br
+.B los-install --help
+.br
+.B los-install --version
+.SH DESCRIPTION
+.B los-install
+is the official interactive terminal installer for LeafoleOS.
+It guides the user through disk selection, partitioning, formatting, system copy,
+bootloader installation and basic system configuration.
+.PP
+The installer is destructive only after explicit confirmation. It never formats a disk
+automatically and never silently selects a target disk.
+.SH OPTIONS
+.TP
+.B --help
+Show help.
+.TP
+.B --version
+Show installer version.
+.SH REQUIREMENTS
+Run as root from a LeafoleOS live environment. Required tools include
+lsblk, blkid, sfdisk, mkfs.ext4, rsync (or cp/tar fallback), and grub-install with i386-pc modules.
+.SH SAFETY
+Before writing partition tables or formatting, the installer asks for explicit confirmation
+(text "ERASE" and the target disk path). The selected disk is shown with model/size.
+.SH LIMITATIONS
+Current installer targets BIOS (i386-pc) GRUB installs. UEFI-only systems may require CSM/BIOS mode.
+.SH FILES
+.TP
+.I /run/los-install.log
+Installation log.
+.SH SEE ALSO
+.BR leafole-persist (8),
+.BR leafole-recover (8),
+.BR leafole-disk (1)

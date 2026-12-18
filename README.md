@@ -2,86 +2,196 @@
 
 **An independent Linux distribution by Leafole Labs.**
 
-LeafoleOS is an independent operating system project built around the Linux kernel, with its own system architecture, userspace, visual identity, and build process.
+LeafoleOS is an independent operating system project built around the Linux kernel, with its own userspace, visual identity, init, shell, tooling and build process. It is **100% terminal** (no KDE/GNOME/X11/Wayland/GUI).
 
-The project currently targets a minimal, bootable, **terminal-first** x86_64 system with a custom init, a custom interactive shell, networking, package-management tooling, and a small set of terminal utilities.
+## Current version
 
-## Current milestone
+**0.5.1-dev — Persistent Installation** (evolution of 0.5.0 Terminal-first Evolution).
 
-**0.4.2-dev — Terminal Experience** (terminal-only; no KDE/Plasma/GUI).
+### What 0.5.1 adds over 0.5.0
+- Official installer command: `los-install` (interactive TUI).
+- Disk installation workflow (partition, format, copy system, configure, install GRUB).
+- Installed-system boot path in init (`root=UUID/LABEL/device` handoff with `switch_root`, gated; ISO boot path preserved).
+- Installer runtime tooling packaged in initramfs (best-effort): `sfdisk`, `mkfs.ext4`, `mkswap`, `e2fsck`, `rsync`, `grub-install` + i386-pc GRUB modules.
+- Man page: `los-install(8)`.
+- Documentation updated for install/persistence/recovery.
 
-## What it includes
+### Current status (honest)
+- Implemented and syntax-checked: init root-handoff path, build packaging additions, `los-install` TUI/script, man page, README.
+- Not declared complete without real tests: disk installation boot, persistence after reboot, APT/DPKG persistence after reboot must be validated on real QEMU/VirtualBox runs.
 
-- Linux kernel (`bzImage`) + GRUB-bootable ISO.
-- Minimal initramfs userspace with LeafoleOS `/init` (PID 1), branding, and config.
-- `leafole-shell`: built-ins (`help`, `version`, `sysinfo`, `netinfo`, `history`, `reboot`, `poweroff`, ...), PATH command execution, **TAB autocomplete**, and **command history navigation (Up/Down)**.
-- Networking bootstrap (DHCP + DNS + `curl`/HTTPS CA bundle).
-- APT/DPKG toolchain bundled into the image (host-compatible binaries/libs, best-effort) for terminal package management.
-- Terminal tools: `nano`, `man` (LeafoleOS man pages), `ps`/`top` (procps), `sysfetch`, `lm` (lightweight TUI file manager).
-- Real (non-simulated) commands where provided; behavior follows the actual bundled binaries/scripts.
+## Requirements
 
-## Repository structure
+### Minimum (target)
+- x86_64 CPU (64-bit)
+- 512 MB RAM (1 GB+ recommended for package operations)
+- BIOS boot (i386-pc GRUB target). UEFI/CSM may work only in BIOS-compatible mode (not validated).
+- Disk: 4 GB+ for a minimal installed system (more recommended for APT packages)
+- Virtualization recommended for testing: QEMU or VirtualBox
 
-```text
-LeafoleOS/
-├── Kernel/          # Linux kernel source (upstream tree used by this repo)
-├── OS/              # LeafoleOS userspace (init, shell, interface, config, tools, man pages)
-├── Build/           # Build scripts and generated artifacts
-└── README.md
-```
-
-Key source locations:
-- `OS/init/init` — PID 1 init
-- `OS/shell/leafole-shell` — interactive shell / line editor
-- `OS/bin/` — LeafoleOS utilities (`sysfetch`, `lm`, `man` wrapper)
-- `OS/man/` — man pages
-- `OS/config/leafole.conf` — system identity/version
+### For building the ISO
+- Debian/Ubuntu host (or compatible) with build deps
+- Tools: `build-essential bc flex bison libelf-dev libssl-dev libncurses-dev dwarves busybox-static cpio gzip xz-utils curl ca-certificates grub-pc-bin grub-common xorriso mtools`
+- Optional but used by installer runtime packaging: `rsync e2fsprogs util-linux grub-pc-bin`
 
 ## Build
 
 ```bash
-./Build/build.sh --install-deps   # install host deps (apt-get) + auto-download busybox if missing
-./Build/build.sh                  # build kernel (if needed) + initramfs + ISO
+./Build/build.sh --install-deps   # optional (Debian/Ubuntu)
+./Build/build.sh                  # full build
+./Build/build.sh --skip-kernel    # reuse existing bzImage, rebuild initramfs+ISO
+./Build/build.sh --rebuild-initramfs
 ```
 
-Common options:
+Output: `Build/output/leafoleos-<version>-x86_64.iso` (plus bzImage/initramfs/build-info).
+
+The build script performs static validation and does not claim boot success without a real boot test.
+
+## Boot (live ISO)
 
 ```bash
-./Build/build.sh --skip-kernel        # reuse existing bzImage, rebuild initramfs+ISO
-./Build/build.sh --rebuild-initramfs  # same as above
-./Build/build.sh --install-deps       # install host packages / download missing tools
-./Build/build.sh --jobs 8
+qemu-system-x86_64 -cdrom ./Build/output/leafoleos-0.5.1-dev-x86_64.iso -m 2048 -serial stdio
 ```
 
-`Build/build.sh` downloads/caches a static BusyBox when none is found (`Build/tools/`, gitignored) and can install host build dependencies on Debian/Ubuntu systems. Output artifacts go to `Build/output/` (gitignored except `.gitkeep`).
+Live mode (no `root=` kernel arg) uses the existing initramfs flow and starts `leafole-shell`.
 
-See `Build/README.md` for details.
+## Installation (`los-install`)
 
-## Validation / integrity
+`los-install` is the official LeafoleOS installer.
 
-The build performs static validation (required payload present, initramfs contents, ISO structure) and enforces artifact integrity checks (source `leafole-shell` / init / network script must match the packaged initramfs, and the ISO must contain the exact built initramfs).
+```bash
+los-install            # interactive TUI
+los-install --help
+los-install --version
+```
 
-The build script does **not** run QEMU/VirtualBox and does **not** claim boot success without a real boot test.
+### What the installer does
+1. Checks requirements (root, required tools).
+2. Detects disks (`lsblk`) and shows model/size.
+3. Lets you select target disk manually.
+4. Configures hostname, root password, optional user, swap size.
+5. Shows summary and asks for explicit destructive confirmation (`ERASE` + disk path).
+6. Partitions disk (MBR, BIOS layout: root ext4 + optional swap).
+7. Formats partitions (`mkfs.ext4`, `mkswap`).
+8. Copies the live LeafoleOS system to target.
+9. Installs kernel/initramfs to target `/boot`.
+10. Writes `/etc/fstab`, hostname/hosts, basic user entries.
+11. Installs GRUB (i386-pc) to disk and writes GRUB config with `root=UUID=...`.
+12. Verifies critical files and prints next steps.
 
-## Status
+### Safety
+- No automatic formatting.
+- No silent disk selection.
+- No assumption that `/dev/sda` is correct.
+- Confirmation requires typing `ERASE` and the full disk path.
+- Cancelling is safe before destructive confirmation.
+- If verification fails, installation is reported as incomplete.
 
-LeafoleOS is in early development.
+### After install
+1. Reboot.
+2. Remove ISO/CDROM.
+3. Boot from disk (GRUB menu: "LeafoleOS (installed)").
 
-Working/implemented (build-time/static validation in this repo):
-- Out-of-tree kernel build, initramfs assembly, bootable ISO generation (GRUB).
-- Custom init + shell with line editing, TAB completion, and Up/Down history.
-- Networking bootstrap + curl/HTTPS.
-- Bundled APT/DPKG toolchain and terminal utilities (nano/man/procps/sysfetch/lm).
+## Persistence
 
-Not claimed yet:
-- Real hardware/VM boot success (no boot test executed by this environment).
-- Persistent package state by default (live/initramfs is RAM-first; persistence is an experimental manual option).
-- Full installer, desktop environment, or final package/update UX.
+### Installed system (real persistence)
+When installed to disk, the system boots with `root=UUID=...` and the init performs a gated handoff (`switch_root`) to the real ext4 root filesystem. Filesystem changes are persistent because they are written to disk, including:
+- `/home`, `/root`, `/etc`, `/var`, `/usr`, `/opt` (normal disk filesystem)
+- APT/DPKG database and package files under the installed rootfs
+- system configs, users, host files
 
-## Philosophy
+### Live ISO persistence (existing mechanism)
+The 0.4.2+ init hook remains available in live mode:
+```text
+leafole.persist=LABEL=LEAFOLEPERSIST
+leafole.persist=/dev/sdXN
+```
+This live hook bind-mounts only `/root`, `/var`, and `/etc/apt,/etc/dpkg` (when present). It does **not** provide full persistence for `/home`, `/usr`, `/opt`, or all `/etc`. Use disk installation for full persistence.
 
-LeafoleOS is not intended to be just a themed remake of another distribution. The project is focused on building a real, independent operating system with a clear identity, its own system structure, and a lean terminal-first experience.
+## APT / DPKG
+
+The image includes host-compatible APT/DPKG tooling (best effort, packaged by build). On an installed disk system, package state is on disk and should persist across reboots.
+
+Typical commands:
+```bash
+apt update
+apt install <package>
+apt remove <package>
+dpkg -l
+```
+
+Note: package compatibility depends on the bundled userland ABI and repositories configured in the image.
+
+## Tools / commands
+
+Built-in shell commands (leafole-shell): `help version sysinfo netinfo history cd pwd clear reboot poweroff exit` plus PATH execution, TAB completion, history.
+
+Main LeafoleOS tools:
+- `los-install` — official disk installer (new, 0.5.1)
+- `lfm` — independent TUI file manager (does not replace `lm`)
+- `lm` — original Leafole file manager
+- `leafole-persist` — live persistence helper for existing `leafole.persist=` hook
+- `leafole-disk` — disk/partition/mount inventory
+- `leafole-netdiag` — network diagnostics
+- `leafole-recover` — recovery diagnostics / fsck helper
+- `leafole-logs` — boot/network/dmesg log viewer
+- `sysfetch` — system summary
+- `man` — manual pages
+- `hostnamectl`, `lscpu` — minimal admin helpers
+
+Also available (image-dependent): `nano`, `less`, `ps`, `top`, `free`, `df`, `du`, `uptime`, `ip`, `ping`, `curl`, `apt/dpkg`.
+
+## Recovery
+
+Useful commands:
+```bash
+leafole-recover check
+leafole-recover logs
+leafole-recover mounts
+leafole-recover fsck /dev/sdXN   # target must be unmounted
+leafole-disk
+leafole-netdiag
+leafole-logs all
+```
+
+If installed boot fails, boot the ISO, inspect disk with `leafole-disk`/`lsblk`/`blkid`, mount partitions manually, check `/boot/grub/grub.cfg` and `/etc/fstab`, and review logs.
+
+## Development
+
+### Repository structure
+```text
+LeafoleOS/
+├── Build/                 # build script and artifacts
+├── OS/
+│   ├── bin/               # LeafoleOS commands (packaged by build)
+│   ├── config/            # system config
+│   ├── docs/              # project docs
+│   ├── init/              # PID 1 init
+│   ├── interface/         # banner/UI helpers
+│   ├── man/               # man pages (packaged by build)
+│   ├── network/           # network init
+│   └── shell/             # leafole-shell
+├── Kernel/                # Linux kernel source
+└── README.md
+```
+
+### Protected core components (change only with explicit approval)
+`OS/init/init`, `Build/build.sh`, `OS/shell/leafole-shell`, `OS/bin/lm`, `OS/network/init-network.sh`, `OS/interface/banner.sh`, `OS/config/leafole.conf`, `Build/initramfs/init`.
+
+### Notes for 0.5.1
+- `los-install` is packaged from `OS/bin` by the existing build process.
+- The init contains a minimal, gated `root=` -> `switch_root` path for installed systems; live ISO boot remains the default when no `root=` is provided.
+- The build script now also packages installer runtime tools (best effort).
+
+## Limitations
+
+- BIOS (i386-pc) GRUB install target; UEFI-only boot not implemented/validated.
+- `los-install` currently uses a simple MBR layout (root + optional swap).
+- No automatic disk selection/formatting; manual confirmation required.
+- Installed-system login is minimal (root/user entries + shell); no full login manager.
+- Real QEMU/VirtualBox installation+reboot+APT persistence tests must be executed before claiming full completion.
+- Package compatibility depends on bundled toolchain/repo ABI.
 
 ## License
 
-This repository contains components under different licenses (notably the Linux kernel source and third-party userspace tools). LeafoleOS-specific components should be documented with their respective licenses as the project evolves.
+This repository contains components under different licenses (notably Linux kernel and third-party userspace tools). LeafoleOS-specific components should be documented with their respective licenses as the project evolves.

@@ -1,0 +1,53 @@
+.TH LFM 1 "LeafoleOS 0.5.0" "LeafoleOS" "User Commands"
+.SH NAME
+lfm \- Leafole File Manager (independent TUI)
+.SH SYNOPSIS
+.B lfm
+.SH DESCRIPTION
+.B lfm
+is an independent terminal file manager for LeafoleOS. It does not replace
+.BR lm (1).
+It provides directory navigation and basic file operations.
+.SH KEYS
+.TP
+.B Up/Down, j/k
+Move selection.
+.TP
+.B Enter
+Open directory or file (nano/vi/less/cat).
+.TP
+.B Backspace, h, Left
+Go to parent directory.
+.TP
+.B c
+Copy selected entry (prompts for destination path).
+.TP
+.B m
+Move selected entry (prompts for destination path).
+.TP
+.B r
+Rename selected entry.
+.TP
+.B d
+Delete selected entry (asks for confirmation).
+.TP
+.B n
+Create a directory.
+.TP
+.B o
+Open selected file in editor.
+.TP
+.B .
+Toggle hidden files.
+.TP
+.B /
+Set name filter.
+.TP
+.B q
+Quit.
+.SH NOTES
+This tool is additive and independent from
+.BR lm (1).
+.SH SEE ALSO
+.BR lm (1),
+.BR ls (1)

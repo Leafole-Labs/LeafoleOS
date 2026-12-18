@@ -1,0 +1,21 @@
+.TH LEAFOLE-RECOVER 8 "LeafoleOS 0.5.0" "LeafoleOS" "System Administration"
+.SH NAME
+leafole-recover \- recovery and diagnostics helper
+.SH SYNOPSIS
+.B leafole-recover check
+.br
+.B leafole-recover logs
+.br
+.B leafole-recover mounts
+.br
+.B leafole-recover fsck
+.I DEVICE
+.SH DESCRIPTION
+Provides read-only diagnostics for boot, mounts, config and logs.
+The
+.B fsck
+subcommand invokes the appropriate fsck tool for an unmounted device.
+.SH SEE ALSO
+.BR leafole-persist (8),
+.BR leafole-logs (1),
+.BR dmesg (1)

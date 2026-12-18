@@ -1,0 +1,64 @@
+#!/bin/sh
+# leafole-netdiag - network diagnostics (read-only)
+set -eu
+
+echo "LeafoleOS network diagnostics"
+echo "============================="
+echo "hostname: $(hostname 2>/dev/null || echo unknown)"
+echo ""
+
+echo "== Interfaces / addresses =="
+if command -v ip >/dev/null 2>&1; then
+	ip -brief link 2>/dev/null || ip link 2>/dev/null || true
+	echo ""
+	ip -brief addr 2>/dev/null || ip addr 2>/dev/null || true
+else
+	ifconfig -a 2>/dev/null || echo "(no ip/ifconfig)"
+fi
+
+echo ""
+echo "== Routes =="
+if command -v ip >/dev/null 2>&1; then
+	ip route 2>/dev/null || true
+	ip -6 route 2>/dev/null || true
+else
+	route -n 2>/dev/null || true
+fi
+
+echo ""
+echo "== DNS (/etc/resolv.conf) =="
+if [ -r /etc/resolv.conf ]; then
+	cat /etc/resolv.conf
+else
+	echo "(missing /etc/resolv.conf)"
+fi
+
+echo ""
+echo "== Network log (/run/leafole-network.log) =="
+if [ -r /run/leafole-network.log ]; then
+	tail -n 60 /run/leafole-network.log
+else
+	echo "(no /run/leafole-network.log)"
+fi
+
+echo ""
+echo "== Connectivity checks =="
+GW="$(ip route show default 2>/dev/null | awk '/default/{print $3; exit}' || true)"
+if [ -n "$GW" ]; then
+	echo "Gateway: $GW"
+	if command -v ping >/dev/null 2>&1; then
+		ping -c 1 -W 2 "$GW" >/dev/null 2>&1 && echo "  gateway ping: OK" || echo "  gateway ping: FAIL"
+	else
+		echo "  ping not available"
+	fi
+else
+	echo "Gateway: (none)"
+fi
+if command -v ping >/dev/null 2>&1; then
+	ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1 && echo "external IPv4 (1.1.1.1): OK" || echo "external IPv4 (1.1.1.1): FAIL"
+fi
+if command -v curl >/dev/null 2>&1; then
+	echo "curl: $(command -v curl)"
+else
+	echo "curl: (not found)"
+fi

@@ -1,0 +1,24 @@
+#!/bin/sh
+# leafole-logs - view LeafoleOS logs (read-only)
+set -eu
+N="${2:-80}"
+case "${1:-all}" in
+	boot)
+		[ -r /run/leafole.boot ] && echo "boot: $(cat /run/leafole.boot)" || true
+		dmesg 2>/dev/null | tail -n "$N" || echo "(dmesg unavailable)"
+		;;
+	network)
+		[ -r /run/leafole-network.log ] && tail -n "$N" /run/leafole-network.log || echo "(no /run/leafole-network.log)"
+		;;
+	dmesg)
+		dmesg 2>/dev/null | tail -n "$N" || echo "(dmesg unavailable)"
+		;;
+	all|*)
+		echo "== boot =="
+		[ -r /run/leafole.boot ] && cat /run/leafole.boot || echo "(no /run/leafole.boot)"
+		echo "== network =="
+		[ -r /run/leafole-network.log ] && tail -n "$N" /run/leafole-network.log || echo "(no /run/leafole-network.log)"
+		echo "== dmesg (tail) =="
+		dmesg 2>/dev/null | tail -n "$N" || echo "(dmesg unavailable)"
+		;;
+esac

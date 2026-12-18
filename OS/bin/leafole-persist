@@ -1,0 +1,174 @@
+#!/bin/sh
+# leafole-persist - helper for LeafoleOS 0.4.2 persistence mechanism (leafole.persist=)
+# Works with the EXISTING init hook only. Does NOT modify init/PID 1.
+# Operations that can erase data require explicit --yes-format.
+
+set -eu
+
+PROG="leafole-persist"
+MNT="/mnt/leafole-persist"
+LABEL_DEFAULT="LEAFOLEPERSIST"
+
+usage() {
+	cat <<'EOF'
+leafole-persist - LeafoleOS persistence helper (for existing init hook)
+
+Usage:
+  leafole-persist status
+  leafole-persist guide
+  leafole-persist init-disk DEVICE --yes-format --label LABEL
+
+Commands:
+  status      Show current persistence state (cmdline, mounts, binds).
+  guide       Show how to use the existing leafole.persist= boot parameter.
+  init-disk   Prepare an ext4 persistence partition for the EXISTING init hook.
+              DANGEROUS: formats DEVICE. Requires --yes-format.
+
+Notes:
+  - This tool does NOT change /init, bootloader, or system files.
+  - The 0.4.2 init persists only: /root, /var, and /etc/apt,/etc/dpkg (if present).
+  - It does NOT persist /home, /usr, or the whole /etc.
+  - Boot with: leafole.persist=LABEL=LEAFOLEPERSIST (or leafole.persist=/dev/sdXN)
+EOF
+}
+
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die() { warn "$*"; exit 1; }
+
+cmdline() { [ -r /proc/cmdline ] && cat /proc/cmdline || echo "(unavailable)"; }
+
+find_persist_arg() {
+	# prints value or empty
+	[ -r /proc/cmdline ] || return 0
+	for p in $(cat /proc/cmdline 2>/dev/null); do
+		case "$p" in leafole.persist=*) printf '%s' "${p#leafole.persist=}"; return 0 ;; esac
+	done
+}
+
+status() {
+	echo "leafole-persist status"
+	echo "  cmdline: $(cmdline)"
+	_arg="$(find_persist_arg || true)"
+	if [ -n "$_arg" ]; then
+		echo "  leafole.persist: $_arg"
+	else
+		echo "  leafole.persist: (not set)"
+	fi
+	echo ""
+	echo "Mounts:"
+	if command -v findmnt >/dev/null 2>&1; then
+		findmnt --target "$MNT" 2>/dev/null || echo "  $MNT: not mounted"
+		echo ""
+		findmnt /root /var /etc/apt /etc/dpkg 2>/dev/null || mount | grep -E "($MNT| on /(root|var|etc/apt|etc/dpkg) )" || true
+	else
+		mount | grep -E "($MNT| on /(root|var|etc/apt|etc/dpkg) )" || echo "  (no matching mounts)"
+	fi
+	echo ""
+	echo "Expected layout on persistence device (for existing init):"
+	echo "  $MNT/root        -> bind-mounted to /root"
+	echo "  $MNT/var         -> bind-mounted to /var (includes /var/lib/dpkg, /var/log, caches)"
+	echo "  $MNT/etc/apt     -> bind-mounted to /etc/apt (only if exists)"
+	echo "  $MNT/etc/dpkg    -> bind-mounted to /etc/dpkg (only if exists)"
+	echo ""
+	echo "NOT persisted by existing init: /home, /usr, /etc (except apt/dpkg binds), /boot."
+}
+
+guide() {
+	cat <<EOF
+LeafoleOS 0.4.2 persistence (existing mechanism)
+
+The existing init ($(/bin/echo /init)) supports:
+  leafole.persist=LABEL=LEAFOLEPERSIST
+  leafole.persist=/dev/sdXN
+
+What it does (as implemented in 0.4.2 init):
+  - mounts the device at $MNT
+  - bind-mounts $MNT/root -> /root
+  - bind-mounts $MNT/var  -> /var
+  - bind-mounts $MNT/etc/apt and $MNT/etc/dpkg -> /etc/apt,/etc/dpkg (only if dirs exist)
+
+Limits (real, no workaround without changing init):
+  - /home is NOT persisted
+  - /usr is NOT persisted
+  - /etc outside apt/dpkg is NOT persisted
+  - no automatic disk formatting/partitioning
+  - no installer; boot parameter must be provided manually at GRUB/menu
+
+Manual preparation (DANGEROUS - erases target partition):
+  1) Identify disk/partition: leafole-disk list
+  2) Format and label: leafole-persist init-disk /dev/sdXN --yes-format --label $LABEL_DEFAULT
+  3) Reboot and add kernel arg: leafole.persist=LABEL=$LABEL_DEFAULT
+  4) Verify: leafole-persist status
+
+QEMU example (separate persistent disk):
+  qemu-img create -f qcow2 leafole-persist.qcow2 4G
+  # attach as second disk and boot ISO, then run init-disk inside LeafoleOS on /dev/sdX
+EOF
+}
+
+confirm_format() {
+	_dev="$1"
+	_label="$2"
+	echo "ABOUT TO ERASE ALL DATA on: $_dev"
+	echo "Filesystem: ext4"
+	echo "Label: $_label"
+	echo ""
+	echo "This cannot be undone. The device must be the intended persistence partition."
+	echo "Re-run with --yes-format to proceed."
+	exit 2
+}
+
+init_disk() {
+	_dev=""; _label="$LABEL_DEFAULT"; _yes=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--yes-format) _yes=1 ;;
+			--label) shift; [ $# -gt 0 ] || die "--label requires a value"; _label="$1" ;;
+			--label=*) _label="${1#--label=}" ;;
+			-h|--help) usage; exit 0 ;;
+			-*) die "unknown option: $1" ;;
+			*) [ -z "$_dev" ] || die "unexpected argument: $1"; _dev="$1" ;;
+		esac
+		shift
+	done
+	[ -n "$_dev" ] || die "init-disk requires DEVICE (example: /dev/sdb1)"
+	case "$_dev" in /dev/*) ;; *) die "DEVICE must be a /dev/* path" ;; esac
+	[ -b "$_dev" ] || die "not a block device: $_dev"
+	[ -n "$_yes" ] || confirm_format "$_dev" "$_label"
+
+	# Safety checks
+	if command -v findmnt >/dev/null 2>&1; then
+		if findmnt -rn --source "$_dev" >/dev/null 2>&1; then
+			die "$_dev is mounted; unmount it first"
+		fi
+	fi
+	case "$(cat /proc/mounts 2>/dev/null | awk '{print $1}')" in *"$_dev"*) die "$_dev appears mounted; unmount it first" ;; esac
+
+	command -v mkfs.ext4 >/dev/null 2>&1 || die "mkfs.ext4 not found (cannot format without host/tool support)"
+	command -v blkid >/dev/null 2>&1 || warn "blkid not found; label verification may be limited"
+
+	echo "Formatting $_dev as ext4 with label $_label..."
+	mkfs.ext4 -F -L "$_label" "$_dev"
+
+	echo "Creating persistence directories..."
+	_tmp="/run/leafole-persist-init.$$"
+	mkdir -p "$_tmp"
+	mount "$_dev" "$_tmp"
+	mkdir -p "$_tmp/root" "$_tmp/var/log" "$_tmp/etc/apt" "$_tmp/etc/dpkg"
+	sync
+	umount "$_tmp" || die "failed to unmount $_tmp (data may still be syncing)"
+	rmdir "$_tmp" 2>/dev/null || true
+
+	echo ""
+	echo "Persistence partition prepared."
+	echo "Boot LeafoleOS with kernel arg: leafole.persist=LABEL=$_label"
+	echo "Then verify inside the system with: leafole-persist status"
+}
+
+case "${1:-}" in
+	status) shift; status "$@" ;;
+	guide) shift; guide "$@" ;;
+	init-disk) shift; init_disk "$@" ;;
+	-h|--help|"") usage ;;
+	*) die "unknown command: ${1}. Use --help." ;;
+esac

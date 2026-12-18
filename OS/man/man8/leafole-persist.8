@@ -1,0 +1,38 @@
+.TH LEAFOLE-PERSIST 8 "LeafoleOS 0.5.0" "LeafoleOS" "System Administration"
+.SH NAME
+leafole-persist \- helper for the existing LeafoleOS persistence boot hook
+.SH SYNOPSIS
+.B leafole-persist status
+.br
+.B leafole-persist guide
+.br
+.B leafole-persist init-disk
+.I DEVICE
+.B --yes-format
+.RB [ --label
+.IR LABEL ]
+.SH DESCRIPTION
+.B leafole-persist
+prepares and inspects storage for the existing 0.4.2 init mechanism.
+It does not modify /init or the bootloader.
+.SH COMMANDS
+.TP
+.B status
+Shows cmdline, mount state, and what the existing init persists.
+.TP
+.B guide
+Shows manual usage of
+.B leafole.persist=LABEL=...
+.TP
+.B init-disk
+Formats DEVICE as ext4 and creates directories expected by the existing init.
+Requires
+.B --yes-format
+and refuses mounted devices.
+.SH LIMITS
+The 0.4.2 init persists /root, /var, and /etc/apt,/etc/dpkg (when present).
+It does not persist /home, /usr, or the whole /etc.
+No workaround is applied by this tool.
+.SH SEE ALSO
+.BR leafole-recover (8),
+.BR leafole-disk (1)

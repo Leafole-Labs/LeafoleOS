@@ -1,0 +1,122 @@
+#!/bin/sh
+# leafole-recover - recovery/diagnostic helper (read-only by default)
+# Does not modify init, bootloader, or system config.
+set -eu
+
+PROG="leafole-recover"
+usage() {
+	cat <<'EOF'
+leafole-recover - LeafoleOS recovery/diagnostics helper
+
+Usage:
+  leafole-recover check
+  leafole-recover logs
+  leafole-recover mounts
+  leafole-recover fsck DEVICE
+
+Commands:
+  check    Show boot/config/mount/network summary and common issues.
+  logs     Show available logs (boot/network/dmesg tails).
+  mounts   Show mount and persistence-related state.
+  fsck     Run filesystem check tool for DEVICE (interactive; requires fsck.* binary).
+
+Notes:
+  - This tool does not change system files.
+  - fsck may modify filesystem metadata; run it only on unmounted target partitions.
+  - Recovery mode boot entry is NOT added automatically (would require changing build/init).
+EOF
+}
+
+hdr() { echo ""; echo "== $* =="; }
+
+check() {
+	echo "LeafoleOS recovery check"
+	echo "========================"
+	hdr "System"
+	echo "version: $(cat /etc/leafole/leafole.conf 2>/dev/null | grep LEAFOLE_VERSION || echo unknown)"
+	echo "kernel:  $(uname -r 2>/dev/null || true)"
+	echo "uptime:  $(uptime 2>/dev/null || cut -d. -f1 /proc/uptime 2>/dev/null || true)"
+	hdr "Cmdline"
+	cat /proc/cmdline 2>/dev/null || echo "(no /proc/cmdline)"
+	hdr "Mounts (key)"
+	mount | grep -E 'on /( |proc|sys|dev|run|tmp|root|var|etc/apt|etc/dpkg|mnt/leafole-persist) ' 2>/dev/null || mount 2>/dev/null || true
+	hdr "Persistence"
+	if command -v leafole-persist >/dev/null 2>&1; then
+		leafole-persist status 2>/dev/null || true
+	else
+		echo "leafole-persist tool not found"
+	fi
+	hdr "Config files"
+	for f in /etc/leafole/leafole.conf /etc/resolv.conf /etc/os-release /usr/share/leafole/init-network.sh; do
+		if [ -e "$f" ]; then echo "OK  $f"; else echo "MISS $f"; fi
+	done
+	hdr "Disk space"
+	df -h 2>/dev/null | sed -n '1,20p' || true
+	hdr "Recent dmesg (errors)"
+	dmesg 2>/dev/null | grep -iE 'error|fail|ext4|vfat|mount|i/o|panic' | tail -n 40 || echo "(no dmesg or no matches)"
+}
+
+logs() {
+	hdr "Boot marker"
+	[ -r /run/leafole.boot ] && cat /run/leafole.boot || echo "(missing /run/leafole.boot)"
+	hdr "Network log"
+	if [ -r /run/leafole-network.log ]; then tail -n 80 /run/leafole-network.log; else echo "(missing)"; fi
+	hdr "System logs (/var/log)"
+	ls -la /var/log 2>/dev/null || true
+	for f in /var/log/messages /var/log/syslog /var/log/leafole/boot.log /var/log/leafole/network.log; do
+		[ -r "$f" ] && { echo "--- $f (tail) ---"; tail -n 40 "$f"; }
+	done
+	hdr "dmesg tail"
+	dmesg 2>/dev/null | tail -n 60 || echo "(dmesg unavailable)"
+}
+
+mounts() {
+	hdr "mount"
+	mount 2>/dev/null || cat /proc/mounts 2>/dev/null || true
+	hdr "findmnt"
+	command -v findmnt >/dev/null 2>&1 && findmnt 2>/dev/null || true
+	hdr "persistence dirs"
+	ls -la /mnt/leafole-persist 2>/dev/null || echo "(no /mnt/leafole-persist)"
+}
+
+do_fsck() {
+	_dev="${1:-}"
+	[ -n "$_dev" ] || die "fsck requires DEVICE"
+	case "$_dev" in /dev/*) ;; *) die "DEVICE must be /dev/*" ;; esac
+	[ -b "$_dev" ] || die "not a block device: $_dev"
+	if mount 2>/dev/null | grep -q "^$_dev "; then
+		die "$_dev is mounted. Unmount before fsck."
+	fi
+	_type=""
+	if command -v blkid >/dev/null 2>&1; then
+		_type="$(blkid -o value -s TYPE "$_dev" 2>/dev/null || true)"
+	fi
+	echo "Detected type: ${_type:-unknown}"
+	case "$_type" in
+		ext2|ext3|ext4)
+			command -v e2fsck >/dev/null 2>&1 || die "e2fsck not found"
+			echo "Running: e2fsck -f $_dev"
+			e2fsck -f "$_dev"
+			;;
+		vfat|fat|fat32)
+			command -v fsck.vfat >/dev/null 2>&1 || command -v fsck.fat >/dev/null 2>&1 || die "fsck.vfat not found"
+			_tool="$(command -v fsck.vfat 2>/dev/null || command -v fsck.fat)"
+			echo "Running: $_tool -a $_dev"
+			"$_tool" -a "$_dev"
+			;;
+		*)
+			command -v fsck >/dev/null 2>&1 || die "fsck not found for type ${_type:-unknown}"
+			echo "Running: fsck $_dev"
+			fsck "$_dev"
+			;;
+	esac
+}
+
+case "${1:-}" in
+	check) shift; check "$@" ;;
+	logs) shift; logs "$@" ;;
+	mounts) shift; mounts "$@" ;;
+	fsck) shift; do_fsck "$@" ;;
+	-h|--help|"") usage ;;
+	*) die "unknown command: $1" ;;
+esac

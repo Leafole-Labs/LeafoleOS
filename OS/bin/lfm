@@ -1,0 +1,234 @@
+#!/bin/sh
+# lfm - Leafole File Manager (independent TUI). Does NOT replace OS/bin/lm.
+# Keys: Up/Down or j/k move, Enter open, Backspace/h parent, c copy, m move,
+# r rename, d delete (confirm), n new dir, o open with nano, . toggle hidden, q quit
+set -eu
+
+if [ ! -t 0 ] || [ ! -t 1 ]; then
+	echo "lfm: requires an interactive terminal" >&2
+	exit 1
+fi
+
+OLD_STTY="$(stty -g 2>/dev/null || true)"
+CURSOR=1
+OFFSET=0
+SHOW_HIDDEN=0
+STATUS="Ready"
+FILTER=""
+
+cleanup() {
+	stty "$OLD_STTY" 2>/dev/null || stty sane 2>/dev/null || true
+	printf '\033[?25h\033[0m\033[2J\033[H'
+}
+trap 'cleanup; exit 0' INT TERM
+trap 'cleanup' EXIT
+
+term_size() {
+	ROWS=24 COLS=80
+	_sz="$(stty size 2>/dev/null || echo '24 80')"
+	case "$_sz" in *" "*) ROWS="${_sz%% *}"; COLS="${_sz##* }" ;; esac
+	case "$ROWS" in ''|*[!0-9]*) ROWS=24 ;; esac
+	case "$COLS" in ''|*[!0-9]*) COLS=80 ;; esac
+	[ "$ROWS" -lt 8 ] && ROWS=8
+	[ "$COLS" -lt 30 ] && COLS=30
+}
+
+read_key() {
+	_c="$(dd bs=1 count=1 2>/dev/null; printf x)"
+	_c="${_c%x}"
+	[ -n "$_c" ] || { printf 'EOF'; return 0; }
+	if [ "$_c" = "$(printf '\033')" ]; then
+		_c2="$(dd bs=1 count=1 2>/dev/null; printf x)"; _c2="${_c2%x}"
+		_c3="$(dd bs=1 count=1 2>/dev/null; printf x)"; _c3="${_c3%x}"
+		if [ "$_c2" = "[" ]; then
+			case "$_c3" in
+				A) printf 'UP'; return 0 ;;
+				B) printf 'DOWN'; return 0 ;;
+				C) printf 'RIGHT'; return 0 ;;
+				D) printf 'LEFT'; return 0 ;;
+			esac
+		fi
+		printf 'ESC'; return 0
+	fi
+	case "$_c" in
+		"$(printf '\n')"|"$(printf '\r')") printf 'ENTER'; return 0 ;;
+		"$(printf '\177')"|"$(printf '\b')") printf 'BS'; return 0 ;;
+		"$(printf '\t')") printf 'TAB'; return 0 ;;
+		" ") printf 'SPACE'; return 0 ;;
+	esac
+	printf '%s' "$_c"
+}
+
+enter_raw() { stty -icanon -echo min 1 time 0 -isig 2>/dev/null || stty -icanon -echo min 1 time 0 2>/dev/null || true; }
+leave_raw() { stty "$OLD_STTY" 2>/dev/null || stty sane 2>/dev/null || true; }
+
+prompt_line() {
+	_msg="$1"; _def="${2:-}"
+	leave_raw
+	printf '\033[?25h\033[%s;1H\033[2K%s' "$ROWS" "$_msg"
+	[ -n "$_def" ] && printf ' [%s]' "$_def"
+	printf ': '
+	IFS= read -r _ans || _ans=""
+	[ -z "$_ans" ] && _ans="$_def"
+	printf '%s' "$_ans"
+	enter_raw
+}
+
+confirm() {
+	_msg="$1"
+	leave_raw
+	printf '\033[?25h\033[%s;1H\033[2K%s [y/N]: ' "$ROWS" "$_msg"
+	IFS= read -r _ans || _ans=""
+	enter_raw
+	case "$_ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+list_entries() {
+	_dir="$1"
+	_tmp="$(mktemp /tmp/lfm.XXXXXX 2>/dev/null || echo /tmp/lfm.$$)"
+	# dirs first, then files
+	{
+		printf '%s\n' '..'
+		for _p in "$_dir"/* "$_dir"/.[!.]* "$_dir"/..?*; do
+			[ -e "$_p" ] || continue
+			_name="${_p##*/}"
+			[ "$_name" = "." ] || [ "$_name" = ".." ] && continue
+			if [ "$SHOW_HIDDEN" -eq 0 ]; then
+				case "$_name" in .* ) continue ;; esac
+			fi
+			if [ -n "$FILTER" ]; then
+				case "$_name" in *"$FILTER"*) ;; *) continue ;; esac
+			fi
+			if [ -d "$_p" ]; then printf 'D\t%s\n' "$_name"; else printf 'F\t%s\n' "$_name"; fi
+		done
+	} | awk -F'\t' 'NR==1{print; next} {print}' > "$_tmp.raw" 2>/dev/null
+	# sort D/F groups after ".."
+	head -n 1 "$_tmp.raw" > "$_tmp" 2>/dev/null
+	tail -n +2 "$_tmp.raw" | sort -t"$(printf '\t')" -k1,1 -k2,2f >> "$_tmp" 2>/dev/null || tail -n +2 "$_tmp.raw" >> "$_tmp" 2>/dev/null
+	rm -f "$_tmp.raw" 2>/dev/null || true
+	printf '%s' "$_tmp"
+}
+
+entry_at() {
+	_file="$1"; _n="$2"
+	sed -n "${_n}p" "$_file" 2>/dev/null
+}
+
+count_entries() {
+	wc -l < "$1" 2>/dev/null | tr -d ' '
+}
+
+draw() {
+	term_size
+	_list="$1"
+	_total="$(count_entries "$_list")"
+	[ "$_total" -lt 1 ] && _total=1
+	[ "$CURSOR" -lt 1 ] && CURSOR=1
+	[ "$CURSOR" -gt "$_total" ] && CURSOR="$_total"
+	_visible=$((ROWS - 5))
+	[ "$_visible" -lt 1 ] && _visible=1
+	if [ "$CURSOR" -le "$OFFSET" ]; then OFFSET=$((CURSOR - 1)); fi
+	if [ "$CURSOR" -gt $((OFFSET + _visible)) ]; then OFFSET=$((CURSOR - _visible)); fi
+	[ "$OFFSET" -lt 0 ] && OFFSET=0
+
+	printf '\033[?25l\033[H'
+	printf '\033[2K lfm - Leafole File Manager  |  %s\n' "$PWD"
+	printf '\033[2K [Enter]open [BS/h]up [c]copy [m]move [r]rename [d]del [n]mkdir [o]nano [.]hidden [/]filter [q]quit\n'
+	printf '\033[2K%s\n' "--------------------------------------------------------------------------------" | cut -c1-"$COLS"
+	_i=1
+	_shown=0
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		_idx=$_i
+		_i=$((_i + 1))
+		[ "$_idx" -le "$OFFSET" ] && continue
+		[ "$_shown" -ge "$_visible" ] && break
+		_kind="$(printf '%s' "$_line" | cut -f1)"
+		_name="$(printf '%s' "$_line" | cut -f2-)"
+		[ "$_line" = ".." ] && { _kind="D"; _name=".."; }
+		_mark=" "
+		[ "$_kind" = "D" ] && _mark="/"
+		_prefix="  "
+		[ "$_idx" -eq "$CURSOR" ] && _prefix="> "
+		_disp="$_prefix$_name$_mark"
+		# truncate
+		_disp="$(printf '%s' "$_disp" | cut -c1-$((COLS-1)))"
+		if [ "$_idx" -eq "$CURSOR" ]; then
+			printf '\033[2K\033[7m%s\033[0m\n' "$_disp"
+		else
+			printf '\033[2K%s\n' "$_disp"
+		fi
+		_shown=$((_shown + 1))
+	done < "$_list"
+	while [ "$_shown" -lt "$_visible" ]; do printf '\033[2K\n'; _shown=$((_shown + 1)); done
+	printf '\033[2K%s\n' "--------------------------------------------------------------------------------" | cut -c1-"$COLS"
+	printf '\033[2K %s (%s items)\033[K' "$STATUS" "$_total"
+}
+
+open_entry() {
+	_line="$1"
+	_kind="$(printf '%s' "$_line" | cut -f1)"
+	_name="$(printf '%s' "$_line" | cut -f2-)"
+	[ "$_line" = ".." ] && { cd .. 2>/dev/null || true; CURSOR=1; OFFSET=0; return; }
+	[ -z "$_name" ] && return
+	if [ "$_kind" = "D" ] || [ -d "$_name" ]; then
+		cd -- "$_name" 2>/dev/null || STATUS="Cannot enter: $_name"
+		CURSOR=1; OFFSET=0
+	else
+		leave_raw
+		printf '\033[?25h\033[2J\033[H'
+		if command -v nano >/dev/null 2>&1; then nano -- "$_name"
+		elif command -v vi >/dev/null 2>&1; then vi -- "$_name"
+		elif command -v less >/dev/null 2>&1; then less -- "$_name"
+		else cat -- "$_name"; printf '\n[press Enter]'; read -r _ || true; fi
+		enter_raw
+	fi
+}
+
+main() {
+	enter_raw
+	while :; do
+		_listf="$(list_entries "$PWD")"
+		_total="$(count_entries "$_listf")"
+		[ "$_total" -lt 1 ] && _total=1
+		[ "$CURSOR" -gt "$_total" ] && CURSOR="$_total"
+		draw "$_listf"
+		_k="$(read_key)"
+		_line="$(entry_at "$_listf" "$CURSOR")"
+		_kind="$(printf '%s' "$_line" | cut -f1)"
+		_name="$(printf '%s' "$_line" | cut -f2-)"
+		[ "$_line" = ".." ] && { _kind="D"; _name=".."; }
+		case "$_k" in
+			UP|k) CURSOR=$((CURSOR - 1)); [ "$CURSOR" -lt 1 ] && CURSOR=1 ;;
+			DOWN|j) CURSOR=$((CURSOR + 1)) ;;
+			ENTER) open_entry "$_line"; STATUS="Opened" ;;
+			BS|h|LEFT) cd .. 2>/dev/null || true; CURSOR=1; OFFSET=0; STATUS="Parent" ;;
+			.) if [ "$SHOW_HIDDEN" -eq 0 ]; then SHOW_HIDDEN=1; else SHOW_HIDDEN=0; fi; CURSOR=1; OFFSET=0; STATUS="Hidden=$SHOW_HIDDEN" ;;
+			/) _f="$(prompt_line 'Filter name contains' "$FILTER")"; FILTER="$_f"; CURSOR=1; OFFSET=0; STATUS="Filter=$FILTER" ;;
+			n) _d="$(prompt_line 'New directory name' '')"; if [ -n "$_d" ]; then mkdir -p -- "$_d" && STATUS="Created $_d" || STATUS="mkdir failed"; fi ;;
+			d)
+				if [ "$_name" = ".." ] || [ -z "$_name" ]; then STATUS="Nothing to delete"; 
+				elif confirm "Delete '$_name'?"; then
+					if [ -d "$_name" ] && [ ! -L "$_name" ]; then rm -rf -- "$_name" && STATUS="Deleted $_name" || STATUS="Delete failed";
+					else rm -f -- "$_name" && STATUS="Deleted $_name" || STATUS="Delete failed"; fi
+				else STATUS="Delete cancelled"; fi ;;
+			r)
+				if [ "$_name" = ".." ] || [ -z "$_name" ]; then STATUS="Nothing to rename";
+				else _new="$(prompt_line 'Rename to' "$_name")"; if [ -n "$_new" ] && [ "$_new" != "$_name" ]; then mv -- "$_name" "$_new" && STATUS="Renamed to $_new" || STATUS="Rename failed"; else STATUS="Rename cancelled"; fi; fi ;;
+			c)
+				if [ "$_name" = ".." ] || [ -z "$_name" ]; then STATUS="Nothing to copy";
+				else _dst="$(prompt_line 'Copy to (path)' "$_name.copy")"; if [ -n "$_dst" ]; then cp -r -- "$_name" "$_dst" && STATUS="Copied to $_dst" || STATUS="Copy failed"; else STATUS="Copy cancelled"; fi; fi ;;
+			m)
+				if [ "$_name" = ".." ] || [ -z "$_name" ]; then STATUS="Nothing to move";
+				else _dst="$(prompt_line 'Move to (path)' "$_name")"; if [ -n "$_dst" ]; then mv -- "$_name" "$_dst" && STATUS="Moved to $_dst" || STATUS="Move failed"; else STATUS="Move cancelled"; fi; fi ;;
+			o)
+				if [ "$_name" = ".." ] || [ -z "$_name" ]; then STATUS="Nothing to open";
+				else leave_raw; printf '\033[?25h\033[2J\033[H'; if command -v nano >/dev/null 2>&1; then nano -- "$_name"; elif command -v vi >/dev/null 2>&1; then vi -- "$_name"; else less -- "$_name" 2>/dev/null || cat -- "$_name"; fi; enter_raw; fi ;;
+			q|Q) rm -f "$_listf" 2>/dev/null || true; break ;;
+			EOF) rm -f "$_listf" 2>/dev/null || true; break ;;
+			*) STATUS="Key: $_k" ;;
+		esac
+		rm -f "$_listf" 2>/dev/null || true
+	done
+}
+
+main "$@"

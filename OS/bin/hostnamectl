@@ -1,0 +1,20 @@
+#!/bin/sh
+# hostnamectl - minimal hostname info/control (independent LeafoleOS utility)
+set -eu
+case "${1:-status}" in
+	status|"")
+		echo " Static hostname: $(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown)"
+		echo "       Icon name: computer-vm"
+		echo "  Operating System: $(grep PRETTY_NAME= /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || echo LeafoleOS)"
+		echo "            Kernel: $(uname -srmo 2>/dev/null || uname -a 2>/dev/null || true)"
+		echo "      Architecture: $(uname -m 2>/dev/null || true)"
+		;;
+	set-hostname)
+		[ -n "${2:-}" ] || { echo "usage: hostnamectl set-hostname NAME" >&2; exit 2; }
+		echo "$2" > /etc/hostname
+		hostname "$2" 2>/dev/null || true
+		echo "Hostname set to $2"
+		;;
+	--help|-h) echo "usage: hostnamectl [status|set-hostname NAME]" ;;
+	*) echo "hostnamectl: unsupported command: $1" >&2; exit 2 ;;
+esac

@@ -1,0 +1,26 @@
+#!/bin/sh
+# leafole-disk - disk/partition inventory (read-only)
+set -eu
+echo "=== Block devices ==="
+if command -v lsblk >/dev/null 2>&1; then
+	lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,MOUNTPOINTS,MOUNTPOINT 2>/dev/null || lsblk 2>/dev/null || true
+else
+	cat /proc/partitions 2>/dev/null || echo "(no lsblk/proc partitions)"
+fi
+echo ""
+echo "=== Block ids ==="
+if command -v blkid >/dev/null 2>&1; then
+	blkid 2>/dev/null || true
+else
+	for d in /dev/sd?* /dev/vd?* /dev/nvme*n* /dev/mmcblk*p*; do
+		[ -b "$d" ] || continue
+		echo "$d"
+	done 2>/dev/null || true
+fi
+echo ""
+echo "=== Mounts ==="
+if command -v findmnt >/dev/null 2>&1; then
+	findmnt 2>/dev/null || mount
+else
+	mount 2>/dev/null || cat /proc/mounts 2>/dev/null || true
+fi

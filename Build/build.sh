@@ -942,6 +942,40 @@ fi
 rm -f "$LIST_FILE"
 ok "Initramfs archive contents validated"
 
+# Hard verification: ensure packaged shell matches current source (prevents stale artifact reuse).
+verify_initramfs_file_match() {
+	local archive="$1" member="$2" source_file="$3"
+	local tmp extracted
+	tmp="$(mktemp -d /tmp/leafole-initramfs-verify.XXXXXX)" || die "Failed to create temp dir for initramfs verification"
+	mkdir -p "$tmp/out"
+	(
+		cd "$tmp/out"
+		case "$COMPRESS_BIN" in
+			gzip) gzip -dc "$archive" ;;
+			xz) xz -dc "$archive" ;;
+			*) "$COMPRESS_BIN" -dc "$archive" ;;
+		esac | cpio -id --quiet "$member" "./$member" 2>/dev/null
+	) || { rm -rf "$tmp"; die "Failed to extract $member from $archive for verification"; }
+	extracted="$tmp/out/$member"
+	[ -f "$extracted" ] || extracted="$tmp/out/./$member"
+	[ -f "$extracted" ] || { rm -rf "$tmp"; die "Verification failed: $member not found after extraction from $archive"; }
+	if ! cmp -s "$source_file" "$extracted"; then
+		echo "[leafole-build][ERROR] Packaged file does not match source: $member" >&2
+		echo "  source: $source_file" >&2
+		echo "  source sha256: $(sha256sum "$source_file" | awk '{print $1}')" >&2
+		echo "  packaged sha256: $(sha256sum "$extracted" | awk '{print $1}')" >&2
+		rm -rf "$tmp"
+		die "Initramfs verification failed: stale or incorrect $member"
+	fi
+	rm -rf "$tmp"
+	ok "Verified initramfs payload matches source: $member"
+}
+
+verify_initramfs_file_match "$INITRAMFS_OUT" "usr/bin/leafole-shell" "$OS_DIR/shell/leafole-shell"
+verify_initramfs_file_match "$INITRAMFS_OUT" "init" "$OS_DIR/init/init"
+verify_initramfs_file_match "$INITRAMFS_OUT" "usr/share/leafole/init-network.sh" "$OS_DIR/network/init-network.sh"
+
+
 # ---------- stage 7-9: ISO staging + generation + validation ----------
 log "Staging ISO tree..."
 
@@ -959,6 +993,10 @@ ok "Kernel artifact staged: $KERNEL_OUT ($(du -h "$KERNEL_OUT" | awk '{print $1}
 cp -f "$KERNEL_OUT" "$ISO_WORK/boot/bzImage"
 cp -f "$INITRAMFS_OUT" "$ISO_WORK/boot/initramfs.cpio.gz"
 chmod 0644 "$ISO_WORK/boot/bzImage" "$ISO_WORK/boot/initramfs.cpio.gz"
+
+# Hard verification: ISO staging must contain the exact initramfs just built.
+cmp -s "$INITRAMFS_OUT" "$ISO_WORK/boot/initramfs.cpio.gz" || die "ISO staging verification failed: staged initramfs differs from built initramfs"
+ok "Verified staged ISO initramfs matches built initramfs"
 
 # GRUB config (branding + serial + kernel params)
 # Default kernel cmdline (as requested): earlycon + tty0 + verbose logging.
@@ -1026,6 +1064,42 @@ if "$XORRISO" -indev "$ISO_OUT" -find / -name '*' 2>/dev/null > "$ISO_LIST"; the
 	fi
 	rm -f "$ISO_LIST"
 	ok "ISO structure validated"
+
+	# Hard verification: extract initramfs from ISO and compare to built initramfs and source shell.
+	ISO_EXTRACT_DIR="/tmp/leafole-iso-verify.$$"
+	mkdir -p "$ISO_EXTRACT_DIR"
+	"$XORRISO" -osirrox on -indev "$ISO_OUT" -extract /boot/initramfs.cpio.gz "$ISO_EXTRACT_DIR/initramfs.cpio.gz" >/tmp/leafole-iso-xorriso.$$ 2>&1 \
+		|| { rm -f /tmp/leafole-iso-xorriso.$$; rm -rf "$ISO_EXTRACT_DIR"; die "ISO validation failed: could not extract /boot/initramfs.cpio.gz from ISO"; }
+	rm -f /tmp/leafole-iso-xorriso.$$
+	cmp -s "$INITRAMFS_OUT" "$ISO_EXTRACT_DIR/initramfs.cpio.gz" || {
+		echo "[leafole-build][ERROR] ISO initramfs does not match built initramfs" >&2
+		echo "  build initramfs sha256: $(sha256sum "$INITRAMFS_OUT" | awk '{print $1}')" >&2
+		echo "  iso   initramfs sha256: $(sha256sum "$ISO_EXTRACT_DIR/initramfs.cpio.gz" | awk '{print $1}')" >&2
+		rm -rf "$ISO_EXTRACT_DIR"
+		die "ISO validation failed: initramfs inside ISO differs from built initramfs"
+	}
+	ok "Verified ISO initramfs matches built initramfs"
+
+	# Also verify the shell inside the ISO initramfs matches current source.
+	(
+		cd "$ISO_EXTRACT_DIR"
+		mkdir -p out
+		cd out
+		case "$COMPRESS_BIN" in
+			gzip) gzip -dc "$ISO_EXTRACT_DIR/initramfs.cpio.gz" ;;
+			xz) xz -dc "$ISO_EXTRACT_DIR/initramfs.cpio.gz" ;;
+			*) "$COMPRESS_BIN" -dc "$ISO_EXTRACT_DIR/initramfs.cpio.gz" ;;
+		esac | cpio -id --quiet "usr/bin/leafole-shell" 2>/dev/null
+	) || { rm -rf "$ISO_EXTRACT_DIR"; die "ISO validation failed: could not extract shell from ISO initramfs"; }
+	cmp -s "$OS_DIR/shell/leafole-shell" "$ISO_EXTRACT_DIR/out/usr/bin/leafole-shell" || {
+		echo "[leafole-build][ERROR] Shell inside ISO initramfs does not match source" >&2
+		echo "  source sha256: $(sha256sum "$OS_DIR/shell/leafole-shell" | awk '{print $1}')" >&2
+		echo "  iso shell sha256: $(sha256sum "$ISO_EXTRACT_DIR/out/usr/bin/leafole-shell" | awk '{print $1}')" >&2
+		rm -rf "$ISO_EXTRACT_DIR"
+		die "ISO validation failed: stale shell inside ISO initramfs"
+	}
+	rm -rf "$ISO_EXTRACT_DIR"
+	ok "Verified shell inside ISO initramfs matches source"
 else
 	rm -f "$ISO_LIST"
 	warn "Could not inspect ISO contents with xorriso; file exists but structural listing check was skipped."

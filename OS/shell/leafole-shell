@@ -394,17 +394,32 @@ read_line_editor() {
 	printf '%s' "$_prompt"
 	_stty_saved="$(stty -g 2>/dev/null || true)"
 	# raw-ish mode: no canonical, no echo, but keep signals (intr/quit) so Ctrl+C works
-	stty -icanon -echo min 1 time 0 intr '^C' quit '^\.' erase '^?' 2>/dev/null || {
+	stty -icanon -echo min 1 time 0 -icrnl -inlcr -igncr intr '^C' quit '^\.' erase '^?' 2>/dev/null || {
 		_le_restore_tty; _stty_saved=""; printf '%s' ""; IFS= read -r REPLY; return $?
 	}
 	_buf=""
 	while :; do
-		_ch="$(dd bs=1 count=1 2>/dev/null)"
-		[ $? -eq 0 ] || { _le_restore_tty; _stty_saved=""; printf '\n'; return 1; }
-		# Handle EOF/empty
-		[ -n "$_ch" ] || continue
+		# Read one byte; command substitution strips trailing newlines.
+		# Use an 'x' sentinel via echo so a captured newline becomes "\nx" before stripping.
+		_ch="$(dd bs=1 count=1 2>/dev/null; echo x)"
+		_rc=$?
+		# Strip the trailing sentinel 'x' (and any newline echo may have added was already stripped by cmdsub).
+		_ch="${_ch%x}"
+		[ $_rc -eq 0 ] || { _le_restore_tty; _stty_saved=""; printf '\n'; return 1; }
+		# Empty means EOF/no byte (dd produced nothing).
+		if [ -z "$_ch" ]; then
+			printf '\n'
+			REPLY="$_buf"
+			_le_restore_tty; _stty_saved=""
+			return 1
+		fi
+		# Handle Enter (CR or LF). Note: command substitution strips newlines,
+		# so do not compare with "$(printf '\n')".
+		_nl='
+'
+		_cr="$(printf '\r')"
 		case "$_ch" in
-			"$(printf '\r')"|"$(printf '\n')")
+			"$_nl"|"$_cr")
 				printf '\n'
 				REPLY="$_buf"
 				_le_restore_tty; _stty_saved=""
@@ -418,7 +433,7 @@ read_line_editor() {
 						# redraw line
 						printf '\r\033[2K%s%s' "$_prompt" "$COMPLETE_BUF"
 						_buf="$COMPLETE_BUF"
-						_le_last_tab_prefix="$_buf"; _le_last_tab_count=0
+						_le_last_tab_prefix=""; _le_last_tab_count=0
 						;;
 					redisplay)
 						printf '%s%s' "$_prompt" "$_buf"

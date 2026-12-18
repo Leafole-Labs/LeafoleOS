@@ -95,12 +95,12 @@ do_shutdown() {
 }
 
 parse_cmdline() {
-	LEAFOLE_BOOT_MODE="terminal"
+	LEAFOLE_PERSIST=""
 	[ -r /proc/cmdline ] || return 0
 	_cmdline="$(cat /proc/cmdline 2>/dev/null || true)"
 	for _p in $_cmdline; do
 		case "$_p" in
-			leafole.boot=*) LEAFOLE_BOOT_MODE="${_p#leafole.boot=}" ;;
+			leafole.persist=*) LEAFOLE_PERSIST="${_p#leafole.persist=}" ;;
 		esac
 	done
 }
@@ -199,21 +199,49 @@ mkdir -p /root 2>/dev/null || true
 # Record boot time.
 date '+%Y-%m-%d %H:%M:%S UTC' > /run/leafole.boot 2>/dev/null || true
 
+# Optional persistence hint (experimental): mount a writable partition and bind common dirs.
+# This is intentionally conservative and only activates with explicit boot arg:
+#   leafole.persist=LABEL=...  or leafole.persist=/dev/sdXN
+setup_persistence() {
+	_target="$1"
+	[ -n "$_target" ] || return 0
+	_dev=""
+	case "$_target" in
+		LABEL=*) _label="${_target#LABEL=}"; _dev="$(blkid -L "$_label" 2>/dev/null || true)" ;;
+		/dev/*) _dev="$_target" ;;
+	esac
+	if [ -z "$_dev" ] || [ ! -b "$_dev" ]; then
+		leafole_status fail "Persistence requested but device not found: $_target"
+		return 0
+	fi
+	mkdir -p /mnt/leafole-persist 2>/dev/null || true
+	if ! mount "$_dev" /mnt/leafole-persist 2>/dev/null; then
+		leafole_status fail "Failed to mount persistence device $_dev (continuing without persistence)"
+		return 0
+	fi
+	mkdir -p /mnt/leafole-persist/root /mnt/leafole-persist/etc /mnt/leafole-persist/var 2>/dev/null || true
+	mount --bind /mnt/leafole-persist/root /root 2>/dev/null || true
+	mount --bind /mnt/leafole-persist/var /var 2>/dev/null || true
+	# Keep /etc mostly from initramfs but persist apt/dpkg state.
+	for _d in apt dpkg; do
+		if [ -d "/mnt/leafole-persist/etc/$_d" ]; then
+			mkdir -p "/etc/$_d" 2>/dev/null || true
+			mount --bind "/mnt/leafole-persist/etc/$_d" "/etc/$_d" 2>/dev/null || true
+		fi
+	done
+	leafole_status ok "Persistence mounted from $_dev (experimental)"
+}
+
+if [ -n "${LEAFOLE_PERSIST:-}" ]; then
+	leafole_status wait "Persistence requested: $LEAFOLE_PERSIST"
+	setup_persistence "$LEAFOLE_PERSIST"
+fi
+
 # Networking (best effort; never block shell).
 if [ -x /usr/share/leafole/init-network.sh ]; then
 	/usr/share/leafole/init-network.sh || leafole_status fail "Networking script returned error (continuing)"
 else
 	leafole_status wait "Networking script not found (skipping)"
-fi
-
-# Optional Plasma/graphical boot mode (separate rootfs on ISO). Falls back to terminal.
-if [ "${LEAFOLE_BOOT_MODE:-terminal}" = "plasma" ]; then
-	leafole_status wait "Plasma boot requested (leafole.boot=plasma)"
-	if [ -x /usr/share/leafole/start-plasma.sh ]; then
-		/usr/share/leafole/start-plasma.sh || leafole_status fail "Plasma startup failed; falling back to terminal"
-	else
-		leafole_status fail "Plasma startup script missing; falling back to terminal"
-	fi
 fi
 
 leafole_status ok "System initialization complete"

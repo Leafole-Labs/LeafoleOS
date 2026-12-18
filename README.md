@@ -4,7 +4,7 @@
 
 LeafoleOS is an independent operating system project built around the Linux kernel, with its own system architecture, software configuration, visual identity and build process.
 
-The project aims to deliver a cohesive desktop operating system inspired by Debian and powered by KDE Plasma.
+The project currently targets a minimal, bootable terminal-first system with a custom init, shell, and networking tools.
 
 ## Repository Structure
 
@@ -29,87 +29,88 @@ Contains the Linux kernel source code used as the base for LeafoleOS. The upstre
 
 The main development area of LeafoleOS userspace.
 
-Current (Milestone 0.2) components include:
+Current components include:
 
 - Minimal `/init` (PID 1) userspace bootstrap
 - LeafoleOS interactive shell
 - Boot/interface branding
+- Basic networking bootstrap (DHCP + DNS + `curl`)
 - System configuration
 
 Planned components include:
 
 - Package management
-- KDE Plasma desktop environment
 - Installer
 - Additional system utilities and services
 
 ### Build
 
-Contains build scripts and generated artifacts, including:
+Contains build scripts and generated artifacts.
 
-- Initramfs images
-- Kernel boot artifacts (built/copied)
-- Bootable ISO image (GRUB + kernel + initramfs)
-- Build metadata
+- `Build/build.sh`: builds kernel (if needed), initramfs, and a bootable ISO
+- Output artifacts: `Build/output/`
 
-## Milestone 0.2 — First Boot ISO (pipeline)
+See `Build/README.md` for dependencies and usage.
 
-This repository includes the Milestone 0.2 build pipeline to produce a bootable LeafoleOS x86_64 ISO:
+## Milestone 0.3 (Terminal Boot + Networking)
 
-- Kernel build (out-of-tree) from `Kernel/`
-- Initramfs assembly with BusyBox + LeafoleOS userspace
-- GRUB ISO staging (`Build/iso/boot/grub/grub.cfg`)
-- ISO generation with `grub-mkrescue`/`xorriso`
-- Static validation of initramfs and ISO contents
+The current milestone builds a bootable x86_64 ISO that boots into a minimal LeafoleOS userspace and provides:
 
-See:
-- `OS/README.md`
-- `Build/README.md`
+- GRUB boot menu (terminal default + verbose)
+- Linux kernel (`bzImage`)
+- LeafoleOS initramfs (`init` + shell + branding + config)
+- Automatic network bring-up (best effort) and `curl`/HTTPS support in initramfs
 
-> Important: no QEMU/boot/runtime test is performed by the build script in this milestone. Do not claim boot success without a real boot test.
+The build script does **not** run QEMU/VirtualBox and does **not** claim boot success without a real boot test.
 
-## Quick build (Debian/Ubuntu)
+## Quick Build
 
-```sh
-sudo apt-get update
-sudo apt-get install \
-  build-essential bc flex bison libelf-dev libssl-dev libncurses-dev dwarves \
-  busybox-static cpio gzip xz-utils grub-pc-bin grub-common xorriso mtools
-
-chmod +x Build/build.sh
+```bash
 ./Build/build.sh
 ```
 
-Output (default): `Build/output/leafoleos-0.2.0-x86_64.iso`
+Common options:
+
+```bash
+./Build/build.sh --skip-kernel        # reuse existing bzImage, rebuild initramfs+ISO
+./Build/build.sh --rebuild-initramfs  # same as above
+./Build/build.sh --jobs 8
+```
+
+## Status
+
+LeafoleOS is in early development.
+
+What works now (build-time/static validation):
+
+- Out-of-tree kernel build support (keeps `Kernel/` clean)
+- Initramfs assembly with LeafoleOS `/init`, shell, branding and config
+- Bootable ISO generation via `grub-mkrescue`
+- Static checks for required files in initramfs/ISO
+
+What is **not** claimed yet:
+
+- Real hardware/VM boot success (no boot test executed by this environment)
+- Full installer / package manager / desktop environment
 
 ## Philosophy
 
-- **Independence:** maintain a distinct operating system identity.
-- **Openness:** build on open-source software and transparent development.
-- **Consistency:** provide an integrated desktop experience.
-- **Maintainability:** keep components modular and independently manageable.
+LeafoleOS is not intended to be just a themed remake of another distribution.
 
-## Technology
+The project is focused on building a real, independent operating system with:
 
-| Component | Technology |
-|---|---|
-| Kernel | Linux |
-| Distribution inspiration | Debian |
-| Desktop environment | KDE Plasma (planned) |
-| Build system | Shell scripts + kernel build tools + GRUB/xorriso |
+- A clear identity
+- Its own system structure
+- Its own userspace direction
+- A strong visual experience
+- Long-term technical independence
 
-## Project Status
+## Project Vision
 
-<sub>Early development — architecture and foundations.</sub>
-
-LeafoleOS is currently in its initial development stage. Components, technologies and implementation details are subject to change.
+LeafoleOS is part of a larger ecosystem by Leafole Labs and is intended to evolve into a complete operating system platform.
 
 ## License
 
-Licensing will be defined according to the individual components and their respective upstream licenses.
+The repository may contain components under different licenses, especially the Linux kernel source and other third-party software.
 
----
-
-**Leafole Labs**
-
-*An operating system of our own.*
+LeafoleOS-specific components should be documented with their respective licenses as the project evolves.

@@ -46,6 +46,13 @@ SKIP_KERNEL=0
 REBUILD_INITRAMFS=0
 ISO_NAME=""
 BUSYBOX_BIN="${LEAFOLE_BUSYBOX:-}"
+CURL_BIN="${LEAFOLE_CURL:-$(command -v curl 2>/dev/null || true)}"
+CA_BUNDLE="${LEAFOLE_CA_BUNDLE:-}"
+if [ -z "$CA_BUNDLE" ]; then
+	for _ca in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem; do
+		[ -f "$_ca" ] && CA_BUNDLE="$_ca" && break
+	done
+fi
 
 log()  { printf '[leafole-build] %s\n' "$*"; }
 ok()   { printf '[leafole-build] [OK] %s\n' "$*"; }
@@ -95,8 +102,8 @@ done
 KERNEL_SRC="${LEAFOLE_KERNEL_SRC:-$KERNEL_SRC_DEFAULT}"
 
 # ---------- load version ----------
-LEAFOLE_VERSION="0.2.0"
-LEAFOLE_CODENAME="First Boot ISO"
+LEAFOLE_VERSION="0.4.0"
+LEAFOLE_CODENAME="Terminal Package Manager"
 if [ -f "$CONFIG_FILE" ]; then
 	# shellcheck disable=SC1090
 	. "$CONFIG_FILE"
@@ -104,11 +111,12 @@ fi
 [ -n "$ISO_NAME" ] || ISO_NAME="leafoleos-${LEAFOLE_VERSION}-x86_64.iso"
 
 # ---------- environment / deps ----------
-log "LeafoleOS build starting (Milestone 0.3)"
+log "LeafoleOS build starting (${LEAFOLE_VERSION} ${LEAFOLE_CODENAME})"
 log "Project root: $PROJECT_ROOT"
 log "Kernel source: $KERNEL_SRC"
 log "Output dir:    $OUTPUT_DIR"
 log "ISO name:      $ISO_NAME"
+log "Include apt/dpkg: ${LEAFOLE_INCLUDE_APT:-1}"
 
 if grep -qi microsoft /proc/version 2>/dev/null; then
 	warn "Running under WSL. Building artifacts may work, but boot testing should be done on a Linux host or with QEMU on Windows. (Boot tests are not performed by this script.)"
@@ -280,6 +288,29 @@ if [ "$DEPS_OK" -ne 1 ]; then
 	exit 2
 fi
 
+# ---------- kernel config validation ----------
+validate_required_kernel_config() {
+	local cfg="$1"
+	[ -f "$cfg" ] || die "Kernel config not found for validation: $cfg"
+	# Minimal options required for initramfs boot + serial/TTY console.
+	local required=(BLK_DEV_INITRD RD_GZIP DEVTMPFS DEVTMPFS_MOUNT)
+	local missing=() opt val
+	for opt in "${required[@]}"; do
+		val="$(grep -E "^CONFIG_${opt}=" "$cfg" | head -n1 || true)"
+		if [ "$val" != "CONFIG_${opt}=y" ]; then
+			[ -n "$val" ] || val="# CONFIG_${opt} is not set"
+			missing+=("CONFIG_${opt}=y (current: ${val})")
+		fi
+	done
+	if [ "${#missing[@]}" -gt 0 ]; then
+		err "Kernel config validation failed ($cfg): required built-in options missing."
+		for m in "${missing[@]}"; do err "  - $m"; done
+		return 1
+	fi
+	ok "Kernel config validation passed ($cfg)"
+	return 0
+}
+
 # ---------- resolve kernel image / build decision ----------
 [ -d "$KERNEL_SRC" ] || die "Kernel source not found at: $KERNEL_SRC (set LEAFOLE_KERNEL_SRC to override)"
 [ -f "$KERNEL_SRC/Makefile" ] || die "Kernel source does not look valid (missing Makefile): $KERNEL_SRC"
@@ -307,9 +338,19 @@ EXISTING_KERNEL="$(find_kernel_image || true)"
 if [ "$SKIP_KERNEL" -eq 0 ]; then
 	if [ -n "$EXISTING_KERNEL" ]; then
 		ok "Found existing kernel image: $EXISTING_KERNEL"
-		log "Skipping kernel build (use --skip-kernel explicitly or remove/build as needed)."
-	else
-		log "No existing kernel image found. Kernel build is required."
+		# If an existing build config is present, validate required options. If missing, force rebuild.
+		if [ -f "$KERNEL_BUILD_DIR/.config" ]; then
+			if ! validate_required_kernel_config "$KERNEL_BUILD_DIR/.config"; then
+				warn "Existing kernel image may not satisfy required config; forcing kernel rebuild to apply/fix config."
+				EXISTING_KERNEL=""
+			fi
+		fi
+		if [ -n "$EXISTING_KERNEL" ]; then
+			log "Skipping kernel build (use --skip-kernel explicitly or remove/build as needed)."
+		fi
+	fi
+	if [ -z "$EXISTING_KERNEL" ]; then
+		log "No usable existing kernel image found. Kernel build is required."
 		if [ ${#MISSING_KERNEL[@]} -gt 0 ]; then
 			print_missing "Cannot build kernel: missing required tools/libs:" "${MISSING_KERNEL[@]}" || true
 			err ""
@@ -324,6 +365,10 @@ else
 	log "Skipping kernel build (--skip-kernel / --rebuild-initramfs)."
 	if [ -z "$EXISTING_KERNEL" ]; then
 		warn "No existing kernel image found. ISO can still be assembled only if a kernel image is supplied later; this build will fail before ISO generation."
+	fi
+	if [ -f "$KERNEL_BUILD_DIR/.config" ]; then
+		# Validate config when present even for skip-kernel builds; this catches stale/missing options.
+		validate_required_kernel_config "$KERNEL_BUILD_DIR/.config" || die "Aborting: kernel config missing required options. Rebuild kernel (without --skip-kernel) after fixing config."
 	fi
 fi
 
@@ -357,7 +402,7 @@ if [ "$SKIP_KERNEL" -eq 0 ] && [ -z "$EXISTING_KERNEL" ]; then
 	# Ensure required options for initramfs + serial console boot + basic networking (best-effort).
 	CONFIG_TOOL="$KERNEL_SRC/scripts/config"
 	if [ -x "$CONFIG_TOOL" ]; then
-		log "Enforcing required kernel options for initramfs/serial/networking/graphics..."
+		log "Enforcing required kernel options for initramfs/serial/networking..."
 		(
 			cd "$KERNEL_SRC"
 			"$CONFIG_TOOL" --file "$KERNEL_BUILD_DIR/.config" \
@@ -374,17 +419,17 @@ if [ "$SKIP_KERNEL" -eq 0 ] && [ -z "$EXISTING_KERNEL" ]; then
 				-e NET_FAILOVER -e VIRTIO_NET \
 				-e PCI -e PCI_MSI -e ACPI \
 				-e VIRTIO -e VIRTIO_PCI -e VIRTIO_PCI_LEGACY -e VIRTIO_BLK -e VIRTIO_CONSOLE \
-				-e ISO9660_FS -e LOOP -e SQUASHFS -e SQUASHFS_XZ -e SQUASHFS_ZSTD -e SQUASHFS_FILE_DIRECT \
-				-e DRM -e DRM_KMS_HELPER -e DRM_VIRTIO_GPU -e DRM_BOCHS -e DRM_SIMPLEDRM -e FB -e FRAMEBUFFER_CONSOLE \
-				-e INPUT_EVDEV -e HID_GENERIC -e USB_HID -e USB_XHCI_HCD -e USB_EHCI_HCD \
+				-e ISO9660_FS \
 				-e CMDLINE_BOOL 2>/dev/null || true
 			# Ensure no initramfs source is baked in.
 			"$CONFIG_TOOL" --file "$KERNEL_BUILD_DIR/.config" --set-str INITRAMFS_SOURCE "" 2>/dev/null || true
 		)
 		( cd "$KERNEL_SRC" && make O="$KERNEL_BUILD_DIR" olddefconfig ) >/dev/null || die "make olddefconfig failed after config enforcement"
 		ok "Kernel config prepared"
+		validate_required_kernel_config "$KERNEL_BUILD_DIR/.config" || die "Aborting due to missing required kernel config options."
 	else
 		warn "scripts/config not found; skipping explicit option enforcement (defconfig/config will be used as-is)."
+		validate_required_kernel_config "$KERNEL_BUILD_DIR/.config" || die "Aborting due to missing required kernel config options."
 	fi
 
 	log "Building kernel (jobs=$JOBS, target=bzImage)..."
@@ -529,9 +574,8 @@ cp -f "$OS_DIR/init/init" "$INITRAMFS_WORK/init"
 cp -f "$OS_DIR/shell/leafole-shell" "$INITRAMFS_WORK/usr/bin/leafole-shell"
 cp -f "$OS_DIR/interface/banner.sh" "$INITRAMFS_WORK/usr/share/leafole/banner.sh"
 cp -f "$OS_DIR/network/init-network.sh" "$INITRAMFS_WORK/usr/share/leafole/init-network.sh"
-cp -f "$OS_DIR/plasma/start-plasma.sh" "$INITRAMFS_WORK/usr/share/leafole/start-plasma.sh"
 cp -f "$CONFIG_FILE" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
-chmod 0755 "$INITRAMFS_WORK/init" "$INITRAMFS_WORK/usr/bin/leafole-shell" "$INITRAMFS_WORK/usr/share/leafole/init-network.sh" "$INITRAMFS_WORK/usr/share/leafole/start-plasma.sh"
+chmod 0755 "$INITRAMFS_WORK/init" "$INITRAMFS_WORK/usr/bin/leafole-shell" "$INITRAMFS_WORK/usr/share/leafole/init-network.sh"
 chmod 0644 "$INITRAMFS_WORK/usr/share/leafole/banner.sh" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
 ln -sf /usr/bin/leafole-shell "$INITRAMFS_WORK/bin/leafole-shell"
 
@@ -627,24 +671,21 @@ copy_runtime_libs() {
 	done
 }
 
+copy_one_lib_file() {
+	local lib="$1"
+	[ -n "$lib" ] && [ -e "$lib" ] || return 0
+	mkdir -p "$INITRAMFS_WORK$(dirname "$lib")"
+	cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
+}
+
 install_curl() {
 	[ -n "$CURL_BIN" ] && [ -x "$CURL_BIN" ] || return 1
 	log "Installing curl: $CURL_BIN"
 	copy_runtime_libs "$CURL_BIN" "/usr/bin/curl"
 
 	# DNS resolver NSS modules commonly needed by glibc programs
-	for lib in /usr/lib/x86_64-linux-gnu/libnss_dns.so.2 /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libresolv.so.2; do
-		if [ -e "$lib" ]; then
-			mkdir -p "$INITRAMFS_WORK$(dirname "$lib")"
-			cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
-		fi
-	done
-	# Some systems place these elsewhere
-	for lib in /lib/x86_64-linux-gnu/libnss_dns.so.2 /lib/x86_64-linux-gnu/libnss_files.so.2 /lib/x86_64-linux-gnu/libresolv.so.2; do
-		if [ -e "$lib" ]; then
-			mkdir -p "$INITRAMFS_WORK$(dirname "$lib")"
-			cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
-		fi
+	for lib in /usr/lib/x86_64-linux-gnu/libnss_dns.so.2 /usr/lib/x86_64-linux-gnu/libnss_files.so.2 /usr/lib/x86_64-linux-gnu/libresolv.so.2 /lib/x86_64-linux-gnu/libnss_dns.so.2 /lib/x86_64-linux-gnu/libnss_files.so.2 /lib/x86_64-linux-gnu/libresolv.so.2; do
+		copy_one_lib_file "$lib"
 	done
 
 	# CA certificates
@@ -674,6 +715,161 @@ install_curl() {
 	ok "Installed curl and runtime dependencies"
 }
 
+install_apt_dpkg() {
+	# Best-effort packaging of host apt/dpkg toolchain for a compatible live environment.
+	# This uses host binaries/libs (same architecture) and does not install packages during build.
+	local bins=(
+		/usr/bin/apt /usr/bin/apt-get /usr/bin/apt-cache /usr/bin/apt-config /usr/bin/apt-mark /usr/bin/apt-cdrom /usr/bin/apt-key
+		/usr/bin/dpkg /usr/bin/dpkg-deb /usr/bin/dpkg-query /usr/bin/dpkg-divert /usr/bin/dpkg-statoverride /usr/bin/dpkg-trigger /usr/bin/dpkg-realpath /usr/bin/dpkg-split /usr/bin/dpkg-maintscript-helper /usr/bin/update-alternatives
+		/usr/bin/gpgv /usr/bin/gpg /usr/bin/tar /usr/bin/xz /usr/bin/gzip /usr/bin/bzip2 /usr/bin/lz4 /usr/bin/zstd /usr/bin/find /usr/bin/sort /usr/bin/md5sum /usr/bin/sha256sum
+	)
+	local b
+	for b in "${bins[@]}"; do
+		if [ -x "$b" ]; then
+			copy_runtime_libs "$b" "$b" || true
+		fi
+	done
+
+	# apt methods/helpers and dpkg helpers
+	mkdir -p "$INITRAMFS_WORK/usr/lib/apt/methods" "$INITRAMFS_WORK/usr/lib/apt" "$INITRAMFS_WORK/usr/lib/dpkg" "$INITRAMFS_WORK/usr/libexec/dpkg" "$INITRAMFS_WORK/var/lib/dpkg/info" "$INITRAMFS_WORK/var/lib/dpkg/updates"
+	for p in /usr/lib/apt/methods/* /usr/lib/apt/apt-helper /usr/lib/apt/apt-extracttemplates /usr/lib/apt/planners /usr/lib/apt/solvers; do
+		[ -e "$p" ] || continue
+		if [ -d "$p" ]; then
+			mkdir -p "$INITRAMFS_WORK$p"
+			cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+		else
+			mkdir -p "$INITRAMFS_WORK$(dirname "$p")"
+			cp -a "$p" "$INITRAMFS_WORK$p" 2>/dev/null || true
+			[ -x "$p" ] && copy_runtime_libs "$p" "$p" 2>/dev/null || true
+		fi
+	done
+	for p in /usr/libexec/dpkg/* /usr/lib/dpkg/*; do
+		[ -e "$p" ] || continue
+		if [ -d "$p" ]; then
+			mkdir -p "$INITRAMFS_WORK$p"
+			cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+		else
+			mkdir -p "$INITRAMFS_WORK$(dirname "$p")"
+			cp -a "$p" "$INITRAMFS_WORK$p" 2>/dev/null || true
+			[ -x "$p" ] && copy_runtime_libs "$p" "$p" 2>/dev/null || true
+		fi
+	done
+
+	# Keyrings (host + any debian/ubuntu keyrings present)
+	mkdir -p "$INITRAMFS_WORK/usr/share/keyrings" "$INITRAMFS_WORK/etc/apt/trusted.gpg.d" "$INITRAMFS_WORK/etc/apt/keyrings"
+	for k in /usr/share/keyrings/* /etc/apt/trusted.gpg.d/*; do
+		[ -e "$k" ] || continue
+		mkdir -p "$INITRAMFS_WORK$(dirname "$k")"
+		cp -a "$k" "$INITRAMFS_WORK$k" 2>/dev/null || true
+	done
+
+	# APT/dpkg dirs
+	mkdir -p \
+		"$INITRAMFS_WORK/etc/apt/apt.conf.d" "$INITRAMFS_WORK/etc/apt/preferences.d" "$INITRAMFS_WORK/etc/apt/sources.list.d" \
+		"$INITRAMFS_WORK/var/lib/apt/lists/partial" "$INITRAMFS_WORK/var/cache/apt/archives/partial" \
+		"$INITRAMFS_WORK/var/lib/dpkg" "$INITRAMFS_WORK/var/lib/dpkg/alternatives" "$INITRAMFS_WORK/var/lib/dpkg/info" "$INITRAMFS_WORK/var/lib/dpkg/updates" \
+		"$INITRAMFS_WORK/var/log/apt" "$INITRAMFS_WORK/var/log/dpkg"
+
+	# Minimal apt config
+	cat > "$INITRAMFS_WORK/etc/apt/apt.conf.d/01leafoleos" <<'APTCONF'
+APT::Install-Recommends "0";
+APT::Install-Suggests "0";
+Acquire::Languages "none";
+APT::Get::Assume-Yes "false";
+APT::Sandbox::User "root";
+Dir::State::status "/var/lib/dpkg/status";
+APTCONF
+
+	# Sources: Debian stable (requested). Use official keyring when available.
+	# If only Ubuntu keyrings are available (common on the build host), also configure
+	# a host-compatible Ubuntu source as fallback because the bundled apt/dpkg binaries
+	# and libraries come from the build host and may be ABI-incompatible with Debian packages.
+	if [ -f /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+		cat > "$INITRAMFS_WORK/etc/apt/sources.list.d/debian.sources" <<'SRC'
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: stable stable-updates
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+Types: deb
+URIs: http://security.debian.org/debian-security
+Suites: stable-security
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+SRC
+	elif [ -f /usr/share/keyrings/ubuntu-archive-keyring.gpg ]; then
+		# Host-compatible fallback (documented limitation: host is Ubuntu, no Debian keyring present at build time).
+		cat > "$INITRAMFS_WORK/etc/apt/sources.list.d/ubuntu.sources" <<'SRC'
+Types: deb
+URIs: http://archive.ubuntu.com/ubuntu
+Suites: resolute resolute-updates resolute-security
+Components: main universe
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+SRC
+		cat > "$INITRAMFS_WORK/etc/apt/sources.list.d/debian.sources.disabled" <<'SRC'
+# Debian stable (requested) - disabled because debian-archive-keyring.gpg was not present on build host.
+# Install/provide /usr/share/keyrings/debian-archive-keyring.gpg and rename to debian.sources to enable.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: stable stable-updates
+Components: main contrib non-free non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+SRC
+	else
+		cat > "$INITRAMFS_WORK/etc/apt/sources.list" <<'SRC'
+deb http://deb.debian.org/debian stable main contrib non-free non-free-firmware
+deb http://security.debian.org/debian-security stable-security main contrib non-free non-free-firmware
+SRC
+	fi
+
+	# dpkg status/arch (minimal). Use host arch.
+	local dpkg_arch
+	dpkg_arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+	printf '%s\n' "$dpkg_arch" > "$INITRAMFS_WORK/var/lib/dpkg/arch"
+	: > "$INITRAMFS_WORK/var/lib/dpkg/status"
+	: > "$INITRAMFS_WORK/var/lib/dpkg/available"
+	echo "1.0" > "$INITRAMFS_WORK/var/lib/dpkg/status-old" 2>/dev/null || true
+	mkdir -p "$INITRAMFS_WORK/var/lib/dpkg/triggers"
+	: > "$INITRAMFS_WORK/var/lib/dpkg/diversions"
+	: > "$INITRAMFS_WORK/var/lib/dpkg/statoverride"
+
+	# dpkg/apt expect some common dirs
+	mkdir -p "$INITRAMFS_WORK/usr/share/dpkg" "$INITRAMFS_WORK/etc/dpkg/dpkg.cfg.d"
+	if [ -d /usr/share/dpkg ]; then
+		cp -a /usr/share/dpkg/. "$INITRAMFS_WORK/usr/share/dpkg/" 2>/dev/null || true
+	fi
+	if [ -f /etc/dpkg/dpkg.cfg ]; then
+		cp -f /etc/dpkg/dpkg.cfg "$INITRAMFS_WORK/etc/dpkg/dpkg.cfg" 2>/dev/null || true
+	fi
+
+	# Ensure CA certs for HTTPS apt methods too
+	if [ -n "$CA_BUNDLE" ] && [ -f "$CA_BUNDLE" ]; then
+		mkdir -p "$INITRAMFS_WORK/etc/ssl/certs"
+		cp -f "$CA_BUNDLE" "$INITRAMFS_WORK/etc/ssl/certs/ca-certificates.crt" 2>/dev/null || true
+	fi
+
+	# Runtime shell tools often used by maintainer scripts (best effort)
+	for tool in bash sh tar gzip xz unxz dpkg-deb sed awk grep find sort cut tr head tail wc rm cp mv ln mkdir chmod chown touch uname stat readlink; do
+		local tp
+		tp="$(command -v "$tool" 2>/dev/null || true)"
+		[ -n "$tp" ] && [ -x "$tp" ] || continue
+		if [ ! -e "$INITRAMFS_WORK$tp" ]; then
+			copy_runtime_libs "$tp" "$tp" 2>/dev/null || true
+		fi
+	done
+
+	# Validate critical apt/dpkg presence
+	[ -x "$INITRAMFS_WORK/usr/bin/apt-get" ] || { warn "apt-get not installed in initramfs (missing host binary?)"; return 1; }
+	[ -x "$INITRAMFS_WORK/usr/bin/apt" ] || warn "apt frontend binary missing in initramfs"
+	[ -x "$INITRAMFS_WORK/usr/bin/dpkg" ] || { warn "dpkg not installed in initramfs (missing host binary?)"; return 1; }
+	[ -x "$INITRAMFS_WORK/usr/bin/dpkg-deb" ] || warn "dpkg-deb missing in initramfs"
+	[ -x "$INITRAMFS_WORK/usr/bin/dpkg-query" ] || warn "dpkg-query missing in initramfs"
+	[ -x "$INITRAMFS_WORK/usr/lib/apt/methods/http" ] || warn "APT http method missing in initramfs"
+	[ -s "$INITRAMFS_WORK/var/lib/dpkg/status" ] || true
+	ok "Installed apt/dpkg toolchain (host-compatible) and initialized package database structure"
+}
+
 if [ -n "$BUSYBOX_BIN" ] && [ -x "$BUSYBOX_BIN" ]; then
 	install_busybox "$BUSYBOX_BIN"
 	ok "Installed busybox: $BUSYBOX_BIN"
@@ -686,6 +882,12 @@ if [ -n "$CURL_BIN" ] && [ -x "$CURL_BIN" ]; then
 	install_curl || warn "Failed to install curl into initramfs"
 else
 	warn "curl not installed in initramfs (missing host curl)."
+fi
+
+if [ "${LEAFOLE_INCLUDE_APT:-1}" = "1" ]; then
+	install_apt_dpkg || warn "Failed to fully install apt/dpkg toolchain (continuing; terminal image may lack package manager)"
+else
+	warn "Skipping apt/dpkg packaging (LEAFOLE_INCLUDE_APT=0)"
 fi
 
 # Validate required executables exist in initramfs.
@@ -704,6 +906,12 @@ done
 [ -x "$INITRAMFS_WORK/usr/share/leafole/init-network.sh" ] || die "Network init script missing from initramfs"
 if [ -n "$CURL_BIN" ]; then
 	[ -x "$INITRAMFS_WORK/usr/bin/curl" ] || die "curl was requested/found on host but is missing from initramfs"
+fi
+if [ "${LEAFOLE_INCLUDE_APT:-1}" = "1" ]; then
+	[ -x "$INITRAMFS_WORK/usr/bin/apt-get" ] || warn "apt-get missing from initramfs"
+	[ -x "$INITRAMFS_WORK/usr/bin/dpkg" ] || warn "dpkg missing from initramfs"
+	[ -f "$INITRAMFS_WORK/var/lib/dpkg/status" ] || warn "dpkg status DB missing from initramfs"
+	[ -d "$INITRAMFS_WORK/etc/apt" ] || warn "/etc/apt missing from initramfs"
 fi
 ok "Initramfs payload validated (required executables present)"
 
@@ -724,8 +932,13 @@ grep -Eq '(^\./init$|^init$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initram
 grep -Eq '(^\./usr/bin/leafole-shell$|^usr/bin/leafole-shell$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: leafole-shell missing"; }
 grep -Eq '(^\./etc/leafole/leafole.conf$|^etc/leafole/leafole.conf$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: config missing"; }
 grep -Eq '(^\./usr/share/leafole/init-network.sh$|^usr/share/leafole/init-network.sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: init-network.sh missing"; }
-grep -Eq '(^\./usr/share/leafole/start-plasma.sh$|^usr/share/leafole/start-plasma.sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: start-plasma.sh missing"; }
 grep -Eq '(^\./bin/sh$|^bin/sh$)' "$LIST_FILE" || { rm -f "$LIST_FILE"; die "Initramfs validation failed: /bin/sh missing"; }
+if [ "${LEAFOLE_INCLUDE_APT:-1}" = "1" ]; then
+	grep -Eq '(^\./usr/bin/apt-get$|^usr/bin/apt-get$)' "$LIST_FILE" || warn "Initramfs archive missing apt-get"
+	grep -Eq '(^\./usr/bin/dpkg$|^usr/bin/dpkg$)' "$LIST_FILE" || warn "Initramfs archive missing dpkg"
+	grep -Eq '(^\./var/lib/dpkg/status$|^var/lib/dpkg/status$)' "$LIST_FILE" || warn "Initramfs archive missing dpkg status DB"
+	grep -Eq '(^\./etc/apt/apt.conf.d/01leafoleos$|^etc/apt/apt.conf.d/01leafoleos$)' "$LIST_FILE" || warn "Initramfs archive missing apt config"
+fi
 rm -f "$LIST_FILE"
 ok "Initramfs archive contents validated"
 
@@ -750,7 +963,6 @@ chmod 0644 "$ISO_WORK/boot/bzImage" "$ISO_WORK/boot/initramfs.cpio.gz"
 # GRUB config (branding + serial + kernel params)
 # Default kernel cmdline (as requested): earlycon + tty0 + verbose logging.
 LEAFOLE_KERNEL_CMDLINE="earlycon=uart,io,0x3f8,115200 console=tty0 ignore_loglevel loglevel=8"
-LEAFOLE_KERNEL_CMDLINE_PLASMA="${LEAFOLE_KERNEL_CMDLINE} leafole.boot=plasma"
 cat > "$ISO_WORK/boot/grub/grub.cfg" <<GRUB
 set default=0
 set timeout=5
@@ -761,15 +973,8 @@ terminal_input console serial
 terminal_output console serial
 
 menuentry "LeafoleOS — Terminal (default)" {
-    echo "Loading LeafoleOS kernel (Terminal)..."
+    echo "Loading LeafoleOS kernel..."
     linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE}
-    echo "Loading LeafoleOS initramfs..."
-    initrd /boot/initramfs.cpio.gz
-}
-
-menuentry "LeafoleOS — KDE Plasma" {
-    echo "Loading LeafoleOS kernel (KDE Plasma)..."
-    linux /boot/bzImage ${LEAFOLE_KERNEL_CMDLINE_PLASMA}
     echo "Loading LeafoleOS initramfs..."
     initrd /boot/initramfs.cpio.gz
 }
@@ -783,15 +988,6 @@ menuentry "LeafoleOS — Terminal (verbose)" {
 GRUB
 ok "GRUB config written: $ISO_WORK/boot/grub/grub.cfg"
 
-# Optional graphical rootfs (KDE Plasma) - separate from initramfs.
-PLASMA_ROOTFS="${LEAFOLE_PLASMA_ROOTFS:-$OUTPUT_DIR/rootfs.squashfs}"
-if [ -f "$PLASMA_ROOTFS" ]; then
-	mkdir -p "$ISO_WORK/leafole"
-	cp -f "$PLASMA_ROOTFS" "$ISO_WORK/leafole/rootfs.squashfs"
-	ok "Plasma rootfs included: $PLASMA_ROOTFS ($(du -h "$PLASMA_ROOTFS" | awk '{print $1}'))"
-else
-	warn "Plasma rootfs not found ($PLASMA_ROOTFS). KDE Plasma menu entry will be present but will fall back to terminal unless rootfs is built."
-fi
 
 # Validate staging.
 [ -s "$ISO_WORK/boot/bzImage" ] || die "ISO staging missing kernel image"
@@ -860,7 +1056,7 @@ ok "Wrote build metadata: $BUILD_INFO"
 # ---------- summary ----------
 echo ""
 echo "========================================="
-echo " LeafoleOS build complete (Milestone 0.4-dev)"
+echo " LeafoleOS build complete"
 echo "========================================="
 echo " Kernel:    $KERNEL_OUT"
 echo " Initramfs: $INITRAMFS_OUT"
@@ -868,11 +1064,6 @@ echo " ISO:       $ISO_OUT"
 echo " ISO size:  $(du -h "$ISO_OUT" | awk '{print $1}') ($ISO_SIZE_BYTES bytes)"
 echo " SHA256:    $ISO_SHA256"
 echo " Metadata:  $BUILD_INFO"
-if [ -f "$ISO_WORK/leafole/rootfs.squashfs" ]; then
-	echo " Plasma:    included (rootfs.squashfs)"
-else
-	echo " Plasma:    NOT included (terminal boot still works; graphical entry falls back)"
-fi
 echo ""
 echo "QEMU test (NOT executed by this script):"
 echo "  qemu-system-x86_64 -cdrom \"$ISO_OUT\" -m 2048 -serial stdio"

@@ -1,0 +1,113 @@
+#!/bin/sh
+# Minimal man pager for LeafoleOS (POSIX)
+# Reads man pages from /usr/share/man and renders a readable plain-text view.
+
+set -eu
+
+MANPATH="${MANPATH:-/usr/share/man}"
+PAGER="${PAGER:-}"
+
+usage() {
+  echo "Usage: man [section] name"
+  echo "       man -k keyword"
+}
+
+find_page() {
+  sec="$1"; name="$2"
+  if [ -n "$sec" ]; then
+    p="$MANPATH/man$sec/$name.$sec"
+    [ -f "$p" ] && { echo "$p"; return 0; }
+    p="$MANPATH/man$sec/$name.$sec.gz"
+    [ -f "$p" ] && { echo "$p"; return 0; }
+    return 1
+  fi
+  for d in "$MANPATH"/man[1-9]; do
+    [ -d "$d" ] || continue
+    p="$d/$name.${d##*man}"
+    [ -f "$p" ] && { echo "$p"; return 0; }
+    p="$d/$name.${d##*man}.gz"
+    [ -f "$p" ] && { echo "$p"; return 0; }
+  done
+  # fallback: any matching name.*
+  for p in "$MANPATH"/man[1-9]/"$name".*; do
+    [ -f "$p" ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
+render() {
+  file="$1"
+  if command -v nroff >/dev/null 2>&1; then
+    # Use nroff when available; fallback to simple renderer
+    if printf '' | nroff -man >/dev/null 2>&1; then
+      if echo "$file" | grep -q '\.gz$'; then gzip -dc "$file" | nroff -man 2>/dev/null | sed 's/.\x08//g'
+      else nroff -man "$file" 2>/dev/null | sed 's/.\x08//g'
+      fi
+      return
+    fi
+  fi
+  # Minimal renderer for mdoc/man subset used by LeafoleOS pages
+  if echo "$file" | grep -q '\.gz$'; then src='gzip -dc "$file"'; else src='cat "$file"'; fi
+  eval "$src" | awk '
+    function flush(){ if (line!="") { print line; line="" } }
+    function add(s){ if (line=="") line=s; else line=line " " s }
+    BEGIN { RS="\n"; }
+    /^\.TH/ { gsub(/^\.TH /,""); split($0,a," "); title=toupper(a[1]); sec=a[2]; print title "(" sec ")                    LeafoleOS Manual                    " title "(" sec ")"; print ""; next }
+    /^\.SH / { flush(); sub(/^\.SH /,""); gsub(/"/,""); print "\n" toupper($0); next }
+    /^\.SS / { flush(); sub(/^\.SS /,""); gsub(/"/,""); print "\n" $0; next }
+    /^\.TP/ { flush(); tp=1; next }
+    /^\.B / { flush(); sub(/^\.B /,""); gsub(/"/,""); gsub(/\\/,""); print "  " $0; if(tp){tp=0; indent=1} next }
+    /^\.I / { flush(); sub(/^\.I /,""); gsub(/"/,""); gsub(/\\/,""); if(indent){print "      " $0; indent=0}else print "  " $0; next }
+    /^\.BR / { flush(); sub(/^\.BR /,""); gsub(/"/,""); gsub(/\\/,""); print "  " $0; next }
+    /^\.RI / { flush(); sub(/^\.RI /,""); gsub(/"/,""); gsub(/\\/,""); if(indent){print "      " $0; indent=0}else print "  " $0; next }
+    /^\.PP/ { flush(); print ""; indent=0; next }
+    /^\./ { flush(); sub(/^\.[A-Za-z]+ ?/,""); gsub(/"/,""); print $0; next }
+    /^$/ { flush(); print ""; indent=0; next }
+    { gsub(/\\/,""); if(indent){print "      " $0; indent=0} else print $0 }
+    END { flush() }
+  '
+}
+
+if [ $# -eq 0 ]; then
+  echo "What manual page do you want?"
+  echo "For example, try: man leafole-shell"
+  exit 1
+fi
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -k)
+    shift
+    [ $# -ge 1 ] || { echo "man -k: missing keyword" >&2; exit 1; }
+    grep -Ril "$1" "$MANPATH" 2>/dev/null | sed 's#.*/##; s/\.[0-9].*$//' | sort -u || echo "$1: nothing appropriate"
+    exit 0
+    ;;
+esac
+
+section=""
+name=""
+if [ $# -ge 2 ] && echo "$1" | grep -Eq '^[1-9]$'; then
+  section="$1"; name="$2"
+else
+  name="$1"
+fi
+
+page="$(find_page "$section" "$name" 2>/dev/null || true)"
+if [ -z "$page" ]; then
+  echo "No manual entry for $name${section:+ in section $section}" >&2
+  exit 1
+fi
+
+if [ -t 1 ]; then
+  if [ -n "$PAGER" ] && command -v "$PAGER" >/dev/null 2>&1; then
+    render "$page" | "$PAGER"
+  elif command -v less >/dev/null 2>&1; then
+    render "$page" | less -R -F -X
+  elif command -v more >/dev/null 2>&1; then
+    render "$page" | more
+  else
+    render "$page"
+  fi
+else
+  render "$page"
+fi

@@ -1,0 +1,21 @@
+.TH DPKG 8 "LeafoleOS" "0.4.2-dev" "System Administration"
+.SH NAME
+dpkg \- package manager for Debian
+.SH SYNOPSIS
+.B dpkg
+.RI [ option ... ] " action"
+.SH DESCRIPTION
+dpkg installs, removes, and manages .deb packages and the local package database.
+.SH COMMON COMMANDS
+.TP
+.B dpkg -i package.deb
+Install a local package file.
+.TP
+.B dpkg -l
+List installed packages.
+.TP
+.B dpkg -r package
+Remove a package.
+.SH SEE ALSO
+.BR apt (8),
+.BR apt-get (8)

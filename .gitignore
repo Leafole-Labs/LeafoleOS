@@ -6,13 +6,17 @@
 /Build/initramfs/*
 !/Build/initramfs/.gitkeep
 /Build/kernel-build/
+/Build/tools/
 
 # ISO staging (generated). Keep only the GRUB config template.
-Build/iso/boot/bzImage
-Build/iso/boot/initramfs.cpio.gz
-Build/iso/boot/*.img
-Build/iso/boot/grub/*
+/Build/iso/boot/bzImage
+/Build/iso/boot/initramfs.cpio.gz
+/Build/iso/boot/*.img
+/Build/iso/boot/grub/*
 !/Build/iso/boot/grub/grub.cfg
+
+# Stray/generated root-level copies (source of truth is OS/)
+/usr/
 
 # Common local junk
 .DS_Store

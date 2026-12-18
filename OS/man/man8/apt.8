@@ -1,0 +1,24 @@
+.TH APT 8 "LeafoleOS" "0.4.2-dev" "System Administration"
+.SH NAME
+apt \- command-line interface for package management
+.SH SYNOPSIS
+.B apt
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+High-level package manager frontend. In LeafoleOS the real apt binaries/libraries may be bundled from a compatible system.
+.SH COMMON COMMANDS
+.TP
+.B update
+Update package indexes.
+.TP
+.B install
+Install packages.
+.TP
+.B remove
+Remove packages.
+.SH LIMITATIONS
+In the default LeafoleOS live/initramfs environment, package changes may not persist across reboot unless persistence is configured.
+.SH SEE ALSO
+.BR apt-get (8),
+.BR dpkg (8)

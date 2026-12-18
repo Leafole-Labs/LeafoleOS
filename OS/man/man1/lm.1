@@ -1,0 +1,43 @@
+.TH LM 1 "LeafoleOS" "0.4.2-dev" "LeafoleOS Commands"
+.SH NAME
+lm \- Leafole Manager, a lightweight TUI file manager
+.SH SYNOPSIS
+.B lm
+.SH DESCRIPTION
+lm is a small terminal file manager for LeafoleOS. It provides keyboard navigation and basic file operations without a graphical environment.
+.SH KEYS
+.TP
+.B Up/Down, j/k
+Move selection.
+.TP
+.B Enter/Right
+Open directory or file (files open in nano/vi/less when available).
+.TP
+.B Left
+Go to parent directory.
+.TP
+.B c
+Copy selected item (prompts for destination path).
+.TP
+.B m
+Move selected item.
+.TP
+.B r
+Rename.
+.TP
+.B d
+Delete (asks for confirmation).
+.TP
+.B n
+Create directory.
+.TP
+.B .
+Toggle hidden files.
+.TP
+.B /
+Filter.
+.TP
+.B q
+Quit.
+.SH NOTES
+lm is intentionally minimal. It does not implement full Midnight Commander features.

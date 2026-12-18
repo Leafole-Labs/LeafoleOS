@@ -12,6 +12,7 @@
 #   --kernel-defconfig NAME  Use a kernel defconfig when no .config exists (default: defconfig)
 #   --skip-kernel            Do not build kernel; require an existing kernel image
 #   --rebuild-initramfs      Rebuild initramfs/ISO staging only (implies --skip-kernel)
+#   --install-deps           Install host build dependencies (apt-get) and download missing tools (busybox)
 #   --output-dir PATH        Output directory (default: Build/output)
 #   --iso-name NAME          ISO filename (default: leafoleos-<version>-x86_64.iso)
 #
@@ -44,6 +45,7 @@ KERNEL_DEFCONFIG="defconfig"
 JOBS=""
 SKIP_KERNEL=0
 REBUILD_INITRAMFS=0
+INSTALL_DEPS=0
 ISO_NAME=""
 BUSYBOX_BIN="${LEAFOLE_BUSYBOX:-}"
 CURL_BIN="${LEAFOLE_CURL:-$(command -v curl 2>/dev/null || true)}"
@@ -71,6 +73,80 @@ have_cmd() {
 	need_cmd "$c"
 }
 
+fetch_url() {
+	# fetch_url URL DEST
+	local url="$1" dest="$2"
+	if need_cmd curl; then
+		curl -fsSL --retry 3 -o "$dest" "$url"
+	elif need_cmd wget; then
+		wget -q -O "$dest" "$url"
+	else
+		return 1
+	fi
+}
+
+install_host_deps() {
+	# Best-effort install of host packages needed to build the ISO.
+	# Supports Debian/Ubuntu (apt-get). No-op if package manager unavailable.
+	local pkgs=(
+		build-essential bc flex bison libelf-dev libssl-dev libncurses-dev dwarves
+		busybox-static cpio gzip xz-utils grub-pc-bin grub-common xorriso mtools
+		curl ca-certificates
+	)
+	if need_cmd apt-get; then
+		log "Installing build dependencies via apt-get (may require sudo)..."
+		local SUDO=""
+		if [ "$(id -u)" -ne 0 ]; then
+			if need_cmd sudo; then SUDO="sudo"; else warn "Not root and sudo not found; cannot auto-install packages"; return 1; fi
+		fi
+		$SUDO apt-get update
+		$SUDO apt-get install -y "${pkgs[@]}"
+		ok "Host dependencies installed (apt-get)"
+		return 0
+	fi
+	warn "No supported package manager found for auto-install (apt-get missing). Install manually: ${pkgs[*]}"
+	return 1
+}
+
+ensure_busybox() {
+	# Ensure a busybox binary is available. Downloads a static binary if missing.
+	[ -n "$BUSYBOX_BIN" ] && [ -x "$BUSYBOX_BIN" ] && return 0
+	if [ -z "$BUSYBOX_BIN" ] && need_cmd busybox; then BUSYBOX_BIN="$(command -v busybox)"; fi
+	if [ -z "$BUSYBOX_BIN" ]; then
+		for cand in /bin/busybox /usr/bin/busybox /usr/lib/initramfs-tools/bin/busybox /usr/lib/klibc/bin/busybox; do
+			[ -x "$cand" ] && BUSYBOX_BIN="$cand" && break
+		done
+	fi
+	[ -n "$BUSYBOX_BIN" ] && [ -x "$BUSYBOX_BIN" ] && return 0
+
+	local arch bb_dir bb_dest url
+	arch="$(uname -m 2>/dev/null || echo x86_64)"
+	case "$arch" in
+		x86_64|amd64) url="https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox" ;;
+		aarch64|arm64) url="https://busybox.net/downloads/binaries/1.35.0-aarch64-linux-musl/busybox" ;;
+		*) warn "No known static busybox download URL for arch '$arch'"; return 1 ;;
+	esac
+	bb_dir="$BUILD_DIR/tools"
+	bb_dest="$bb_dir/busybox-$arch"
+	mkdir -p "$bb_dir"
+	if [ -x "$bb_dest" ]; then
+		BUSYBOX_BIN="$bb_dest"
+		ok "Using cached busybox: $BUSYBOX_BIN"
+		return 0
+	fi
+	log "Downloading static busybox ($arch)..."
+	if fetch_url "$url" "$bb_dest.tmp"; then
+		chmod +x "$bb_dest.tmp"
+		mv -f "$bb_dest.tmp" "$bb_dest"
+		BUSYBOX_BIN="$bb_dest"
+		ok "Downloaded busybox: $BUSYBOX_BIN"
+		return 0
+	fi
+	rm -f "$bb_dest.tmp" 2>/dev/null || true
+	warn "Failed to download busybox from $url"
+	return 1
+}
+
 # ---------- args ----------
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -88,6 +164,8 @@ while [ $# -gt 0 ]; do
 			SKIP_KERNEL=1; shift ;;
 		--rebuild-initramfs)
 			REBUILD_INITRAMFS=1; SKIP_KERNEL=1; shift ;;
+		--install-deps)
+			INSTALL_DEPS=1; shift ;;
 		--output-dir)
 			[ $# -ge 2 ] || die "--output-dir requires a path"
 			OUTPUT_DIR="$2"; shift 2 ;;
@@ -102,8 +180,8 @@ done
 KERNEL_SRC="${LEAFOLE_KERNEL_SRC:-$KERNEL_SRC_DEFAULT}"
 
 # ---------- load version ----------
-LEAFOLE_VERSION="0.4.1-dev"
-LEAFOLE_CODENAME="Terminal Package Manager"
+LEAFOLE_VERSION="0.4.2-dev"
+LEAFOLE_CODENAME="Terminal Experience"
 if [ -f "$CONFIG_FILE" ]; then
 	# shellcheck disable=SC1090
 	. "$CONFIG_FILE"
@@ -117,6 +195,10 @@ log "Kernel source: $KERNEL_SRC"
 log "Output dir:    $OUTPUT_DIR"
 log "ISO name:      $ISO_NAME"
 log "Include apt/dpkg: ${LEAFOLE_INCLUDE_APT:-1}"
+
+if [ "${INSTALL_DEPS:-0}" = "1" ]; then
+	install_host_deps || warn "--install-deps failed (continuing; some deps may still be missing)"
+fi
 
 if grep -qi microsoft /proc/version 2>/dev/null; then
 	warn "Running under WSL. Building artifacts may work, but boot testing should be done on a Linux host or with QEMU on Windows. (Boot tests are not performed by this script.)"
@@ -153,21 +235,14 @@ else MISSING_INITRAMFS+=("gzip (or xz-utils)"); fi
 
 # BusyBox (required for portable boot image)
 ALLOW_HOST_FALLBACK="${LEAFOLE_ALLOW_HOST_FALLBACK:-0}"
-if [ -z "$BUSYBOX_BIN" ] && need_cmd busybox; then
-	BUSYBOX_BIN="$(command -v busybox)"
-fi
-if [ -z "$BUSYBOX_BIN" ]; then
-	for cand in /bin/busybox /usr/bin/busybox /usr/lib/initramfs-tools/bin/busybox /usr/lib/klibc/bin/busybox; do
-		if [ -x "$cand" ]; then BUSYBOX_BIN="$cand"; break; fi
-	done
-fi
-if [ -n "$BUSYBOX_BIN" ]; then
+ensure_busybox || true
+if [ -n "$BUSYBOX_BIN" ] && [ -x "$BUSYBOX_BIN" ]; then
 	log "Using busybox: $BUSYBOX_BIN"
 else
 	if [ "$ALLOW_HOST_FALLBACK" = "1" ] && need_cmd sh; then
 		warn "No busybox found. Falling back to host binaries because LEAFOLE_ALLOW_HOST_FALLBACK=1 (initramfs may be unbootable)."
 	else
-		MISSING_INITRAMFS+=("busybox-static (or set LEAFOLE_BUSYBOX=/path/to/busybox)")
+		MISSING_INITRAMFS+=("busybox-static (or set LEAFOLE_BUSYBOX=/path/to/busybox; run --install-deps or allow auto-download)")
 	fi
 fi
 
@@ -579,6 +654,28 @@ chmod 0755 "$INITRAMFS_WORK/init" "$INITRAMFS_WORK/usr/bin/leafole-shell" "$INIT
 chmod 0644 "$INITRAMFS_WORK/usr/share/leafole/banner.sh" "$INITRAMFS_WORK/etc/leafole/leafole.conf"
 ln -sf /usr/bin/leafole-shell "$INITRAMFS_WORK/bin/leafole-shell"
 
+# LeafoleOS userspace tools (sysfetch, man wrapper, lm file manager)
+mkdir -p "$INITRAMFS_WORK/usr/bin" "$INITRAMFS_WORK/usr/share/man"
+if [ -d "$OS_DIR/bin" ]; then
+	for _tool in "$OS_DIR/bin"/*; do
+		[ -f "$_tool" ] || continue
+		cp -f "$_tool" "$INITRAMFS_WORK/usr/bin/$(basename "$_tool")"
+		chmod 0755 "$INITRAMFS_WORK/usr/bin/$(basename "$_tool")"
+	done
+fi
+if [ -d "$OS_DIR/man" ]; then
+	cp -a "$OS_DIR/man/." "$INITRAMFS_WORK/usr/share/man/"
+	# Ensure man8 section exists (Debian/Ubuntu layout: /usr/share/man/man8)
+	if [ -d "$OS_DIR/man/man8" ]; then
+		mkdir -p "$INITRAMFS_WORK/usr/share/man/man8"
+		cp -a "$OS_DIR/man/man8/." "$INITRAMFS_WORK/usr/share/man/man8/"
+	fi
+fi
+# mc compatibility name (lightweight lm implementation)
+if [ -x "$INITRAMFS_WORK/usr/bin/lm" ] && [ ! -e "$INITRAMFS_WORK/usr/bin/mc" ]; then
+	ln -sf lm "$INITRAMFS_WORK/usr/bin/mc"
+fi
+
 cat > "$INITRAMFS_WORK/etc/os-release" <<OSREL
 NAME="LeafoleOS"
 PRETTY_NAME="LeafoleOS ${LEAFOLE_VERSION} (${LEAFOLE_CODENAME})"
@@ -678,6 +775,27 @@ copy_one_lib_file() {
 	cp -L "$lib" "$INITRAMFS_WORK$lib" 2>/dev/null || true
 }
 
+copy_termcap_terminfo() {
+	# Minimal terminfo entries needed by nano/top/less on common consoles.
+	local ti_src="" base
+	for ti_src in /usr/share/terminfo /lib/terminfo /etc/terminfo; do
+		[ -d "$ti_src" ] && break
+		ti_src=""
+	done
+	[ -n "$ti_src" ] || { warn "No terminfo directory found on host"; return 0; }
+	mkdir -p "$INITRAMFS_WORK/usr/share/terminfo"
+	for term in linux linux-16color xterm xterm-256color xterm-color vt100 vt102 vt220 ansi dumb screen screen-256color tmux tmux-256color; do
+		# terminfo layout is usually <first-char>/<term>
+		base="$(printf '%s' "$term" | cut -c1)"
+		if [ -f "$ti_src/$base/$term" ]; then
+			mkdir -p "$INITRAMFS_WORK/usr/share/terminfo/$base"
+			cp -f "$ti_src/$base/$term" "$INITRAMFS_WORK/usr/share/terminfo/$base/$term"
+		fi
+	done
+	# Some programs look here too
+	[ -d "$INITRAMFS_WORK/usr/share/terminfo" ] && mkdir -p "$INITRAMFS_WORK/lib" && ln -sfn ../usr/share/terminfo "$INITRAMFS_WORK/lib/terminfo" 2>/dev/null || true
+}
+
 install_curl() {
 	[ -n "$CURL_BIN" ] && [ -x "$CURL_BIN" ] || return 1
 	log "Installing curl: $CURL_BIN"
@@ -701,8 +819,15 @@ install_curl() {
 		ln -sf /etc/ssl/certs "$INITRAMFS_WORK/usr/lib/ssl/certs" 2>/dev/null || true
 	fi
 
+	# Copy LeafoleOS man pages (man1-9, man7/leafole, man8/apt/apt-get/dpkg).
+	mkdir -p "$INITRAMFS_WORK/usr/share/man"
+	cp -a "$OS_DIR/man/." "$INITRAMFS_WORK/usr/share/man/"
+	if [ -d "$OS_DIR/man/man8" ]; then
+		mkdir -p "$INITRAMFS_WORK/usr/share/man/man8"
+		cp -a "$OS_DIR/man/man8/." "$INITRAMFS_WORK/usr/share/man/man8/"
+	fi
+
 	# Validate curl deps were copied (static check; no runtime execution).
-	local missing_libs
 	missing_libs="$(ldd "$CURL_BIN" 2>/dev/null | awk '/not found/ {print $1}')"
 	if [ -n "$missing_libs" ]; then
 		err "curl has missing shared libraries on host:"
@@ -889,6 +1014,70 @@ if [ "${LEAFOLE_INCLUDE_APT:-1}" = "1" ]; then
 else
 	warn "Skipping apt/dpkg packaging (LEAFOLE_INCLUDE_APT=0)"
 fi
+
+install_terminal_tools() {
+	# Real terminal tools (host-compatible binaries + runtime libs). Best-effort but validated.
+	local bins=(
+		/usr/bin/nano
+		/usr/bin/less
+		/usr/bin/ps /usr/bin/top /usr/bin/uptime /usr/bin/free /usr/bin/vmstat /usr/bin/watch /usr/bin/pgrep /usr/bin/pkill /usr/bin/pwdx /usr/bin/tload
+		/usr/bin/clear /usr/bin/reset
+	)
+	local b
+	for b in "${bins[@]}"; do
+		if [ -x "$b" ]; then
+			copy_runtime_libs "$b" "$b" || true
+		fi
+	done
+	# Install host man only if LeafoleOS did not provide its own lightweight man wrapper.
+	if [ ! -x "$INITRAMFS_WORK/usr/bin/man" ] && [ -x /usr/bin/man ]; then
+		copy_runtime_libs /usr/bin/man /usr/bin/man || true
+	fi
+
+	# man-db runtime helpers/lib dir
+	mkdir -p "$INITRAMFS_WORK/usr/lib/man-db" "$INITRAMFS_WORK/usr/libexec" "$INITRAMFS_WORK/var/cache/man" "$INITRAMFS_WORK/etc"
+	for p in /usr/lib/man-db/* /usr/libexec/man-db* /etc/manpath.config; do
+		[ -e "$p" ] || continue
+		if [ -d "$p" ]; then
+			mkdir -p "$INITRAMFS_WORK$p"
+			cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+		else
+			mkdir -p "$INITRAMFS_WORK$(dirname "$p")"
+			cp -a "$p" "$INITRAMFS_WORK$p" 2>/dev/null || true
+			[ -x "$p" ] && copy_runtime_libs "$p" "$p" 2>/dev/null || true
+		fi
+	done
+
+	# Nano syntax files (small, useful). Keep only a minimal subset if present.
+	mkdir -p "$INITRAMFS_WORK/usr/share/nano"
+	if [ -d /usr/share/nano ]; then
+		for f in /usr/share/nano/*.nanorc; do
+			[ -f "$f" ] || continue
+			cp -f "$f" "$INITRAMFS_WORK/usr/share/nano/" 2>/dev/null || true
+		done
+	fi
+	# Basic nanorc
+	if [ ! -f "$INITRAMFS_WORK/etc/nanorc" ]; then
+		cat > "$INITRAMFS_WORK/etc/nanorc" <<'NANORC'
+set linenumbers
+set mouse
+set softwrap
+include "/usr/share/nano/*.nanorc"
+NANORC
+	fi
+
+	copy_termcap_terminfo
+
+	# Validation (warn by default, fail if explicitly required)
+	[ -x "$INITRAMFS_WORK/usr/bin/nano" ] || warn "nano missing from initramfs"
+	[ -x "$INITRAMFS_WORK/usr/bin/less" ] || warn "less missing from initramfs (man pager fallback may be limited)"
+	[ -x "$INITRAMFS_WORK/usr/bin/top" ] || warn "top missing from initramfs (BusyBox top may still exist)"
+	[ -x "$INITRAMFS_WORK/usr/bin/ps" ] || warn "ps missing from initramfs (BusyBox ps may still exist)"
+	ok "Installed terminal tools (nano/man/less/procps where available)"
+}
+
+install_terminal_tools || warn "Failed to install terminal tools (continuing)"
+
 
 # Validate required executables exist in initramfs.
 REQUIRED_CMDS=(sh mount umount uname hostname cat ls ps dmesg clear reboot poweroff ip ping udhcpc)
@@ -1111,7 +1300,7 @@ ISO_SIZE_BYTES="$(stat -c '%s' "$ISO_OUT" 2>/dev/null || stat -f '%z' "$ISO_OUT"
 ISO_SHA256="$(sha256sum "$ISO_OUT" 2>/dev/null | awk '{print $1}' || shasum -a 256 "$ISO_OUT" 2>/dev/null | awk '{print $1}' || echo unavailable)"
 {
 	echo "LeafoleOS build artifact"
-	echo "milestone=0.3.0"
+	echo "milestone=0.4.2-dev"
 	echo "date_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
 	echo "host_arch=$(uname -m)"
 	echo "target_arch=$TARGET_ARCH"

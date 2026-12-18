@@ -1,0 +1,32 @@
+.TH LEAFOLE-SHELL 1 "LeafoleOS" "0.4.2-dev" "LeafoleOS Commands"
+.SH NAME
+leafole-shell \- interactive shell for LeafoleOS
+.SH SYNOPSIS
+.B leafole-shell
+.SH DESCRIPTION
+The default interactive terminal shell for LeafoleOS. It provides built-in commands, command execution from PATH, line editing, TAB completion, and command history navigation.
+.SH BUILTINS
+help, clear, version, uname, sysinfo, netinfo, history, cd, pwd, echo, exit, reboot, poweroff.
+.SH KEYS
+.TP
+.B Enter
+Execute the current line.
+.TP
+.B Tab
+Complete command/path (press twice to list options).
+.TP
+.B Up/Down
+Navigate command history.
+.TP
+.B Ctrl+C
+Interrupt current input/foreground command and return to prompt.
+.SH FILES
+.TP
+.I /etc/leafole/leafole.conf
+System identity/version configuration.
+.TP
+.I /run/leafole_history
+Default in-memory session history file.
+.SH SEE ALSO
+.BR leafole (7),
+.BR sysfetch (1)

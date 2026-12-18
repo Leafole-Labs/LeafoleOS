@@ -1,0 +1,20 @@
+.TH PS 1 "LeafoleOS" "0.4.2-dev" "User Commands"
+.SH NAME
+ps \- report process status
+.SH SYNOPSIS
+.B ps
+.RI [ options ]
+.SH DESCRIPTION
+Displays running processes from the /proc filesystem.
+.PP
+In LeafoleOS, ps may be provided by procps (full) or BusyBox (limited). The output and supported options depend on the installed implementation.
+.SH EXAMPLES
+.TP
+.B ps
+List processes for the current terminal/session.
+.TP
+.B ps aux
+Show all processes (procps syntax).
+.SH SEE ALSO
+.BR top (1),
+.BR proc (5)

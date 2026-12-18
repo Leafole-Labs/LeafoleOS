@@ -1,0 +1,17 @@
+.TH CURL 1 "LeafoleOS" "0.4.2-dev" "User Commands"
+.SH NAME
+curl \- transfer data from or to a server
+.SH SYNOPSIS
+.B curl
+.RI [ options ] " URL"
+.SH DESCRIPTION
+curl is a command-line tool for HTTP/HTTPS and other protocols. LeafoleOS includes curl for terminal network access.
+.SH EXAMPLES
+.TP
+.B curl --version
+Show curl version and features.
+.TP
+.B curl https://example.com
+Fetch a URL.
+.SH NOTES
+HTTPS certificate validation depends on installed CA certificates.

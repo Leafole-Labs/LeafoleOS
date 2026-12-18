@@ -1,0 +1,109 @@
+#!/bin/sh
+# LeafoleOS sysfetch - small system info display
+# POSIX shell, no heavy runtime dependencies.
+
+esc() { printf '\033[%sm' "$1"; }
+if [ -t 1 ]; then
+  C0="$(esc '0')"; C1="$(esc '1;32')"; C2="$(esc '1;36')"; C3="$(esc '0;37')"; C4="$(esc '1;33')"
+else
+  C0=""; C1=""; C2=""; C3=""; C4=""
+fi
+
+read_os() {
+  NAME="LeafoleOS"; VERSION=""; CODENAME=""; ID=""
+  if [ -r /etc/os-release ]; then
+    . /etc/os-release 2>/dev/null || true
+    NAME="${NAME:-${PRETTY_NAME:-LeafoleOS}}"
+    VERSION="${VERSION_ID:-$VERSION}"
+  fi
+  if [ -r /etc/leafole/leafole.conf ]; then
+    . /etc/leafole/leafole.conf 2>/dev/null || true
+  fi
+  LEAFOLE_NAME="${LEAFOLE_NAME:-$NAME}"
+  LEAFOLE_VERSION="${LEAFOLE_VERSION:-${VERSION:-unknown}}"
+  LEAFOLE_CODENAME="${LEAFOLE_CODENAME:-${CODENAME:-}}"
+}
+read_os
+
+host="$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo leafoleos)"
+kernel="$(uname -r 2>/dev/null || echo unknown)"
+arch="$(uname -m 2>/dev/null || echo unknown)"
+shell_name="${SHELL:-/usr/bin/leafole-shell}"
+shell_name="${shell_name##*/}"
+
+uptime_s=""
+if [ -r /proc/uptime ]; then
+  uptime_s="$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+fi
+if [ -n "$uptime_s" ]; then
+  d=$((uptime_s/86400)); h=$(((uptime_s%86400)/3600)); m=$(((uptime_s%3600)/60))
+  if [ "$d" -gt 0 ]; then uptime="${d}d ${h}h ${m}m";
+  elif [ "$h" -gt 0 ]; then uptime="${h}h ${m}m";
+  else uptime="${m}m"; fi
+else
+  uptime="unknown"
+fi
+
+cpu="unknown"
+if [ -r /proc/cpuinfo ]; then
+  cpu="$(grep -m1 '^model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+  [ -n "$cpu" ] || cpu="$(grep -m1 '^Hardware' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ *//')"
+  [ -n "$cpu" ] || cpu="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null) cores"
+fi
+
+mem_total=""; mem_avail=""
+if [ -r /proc/meminfo ]; then
+  mem_total_k="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null)"
+  mem_avail_k="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null)"
+  if [ -n "$mem_total_k" ]; then mem_total="$((mem_total_k/1024)) MiB"; fi
+  if [ -n "$mem_avail_k" ]; then mem_avail="$((mem_avail_k/1024)) MiB"; fi
+fi
+mem="unknown"
+[ -n "$mem_total" ] && mem="${mem_avail:-?} available / ${mem_total}"
+
+procs="unknown"
+if [ -d /proc ]; then
+  c=0
+  for d in /proc/[0-9]*; do [ -d "$d" ] && c=$((c+1)); done
+  procs="$c"
+fi
+
+ipinfo="unavailable"
+if command -v ip >/dev/null 2>&1; then
+  ipinfo="$(ip -4 -brief addr 2>/dev/null | awk '$1!="lo" && $3!="" {print $1" "$3; exit}')"
+  [ -n "$ipinfo" ] || ipinfo="$(ip -4 -brief addr 2>/dev/null | awk '$1=="lo"{print $1" "$3; exit}')"
+fi
+[ -n "$ipinfo" ] || ipinfo="unavailable"
+
+pkgmgr="none"
+command -v apt-get >/dev/null 2>&1 && pkgmgr="apt/dpkg"
+command -v dpkg >/dev/null 2>&1 && [ "$pkgmgr" = "none" ] && pkgmgr="dpkg"
+
+logo_line() {
+  case "$1" in
+    1) printf '%s        .--.        %s' "$C1" "$C0" ;;
+    2) printf '%s       /    \       %s' "$C1" "$C0" ;;
+    3) printf '%s   .--|  ()  |--.   %s' "$C1" "$C0" ;;
+    4) printf '%s  /   \      /   \  %s' "$C1" "$C0" ;;
+    5) printf '%s |  () \____/ ()  | %s' "$C1" "$C0" ;;
+    6) printf '%s  \    /    \    /  %s' "$C1" "$C0" ;;
+    7) printf '%s   `--|  ()  |--`   %s' "$C1" "$C0" ;;
+    8) printf '%s       \____/       %s' "$C1" "$C0" ;;
+    9) printf '%s     LeafoleOS      %s' "$C2" "$C0" ;;
+    *) printf '                    ' ;;
+  esac
+}
+
+info() { printf '%s%s%s: %s%s%s' "$C2" "$1" "$C0" "$C3" "$2" "$C0"; }
+
+printf '%s  %s\n' "$(logo_line 1)" "$(info "OS" "$LEAFOLE_NAME $LEAFOLE_VERSION${LEAFOLE_CODENAME:+ ($LEAFOLE_CODENAME)}")"
+printf '%s  %s\n' "$(logo_line 2)" "$(info "Host" "$host")"
+printf '%s  %s\n' "$(logo_line 3)" "$(info "Kernel" "$kernel")"
+printf '%s  %s\n' "$(logo_line 4)" "$(info "Arch" "$arch")"
+printf '%s  %s\n' "$(logo_line 5)" "$(info "Uptime" "$uptime")"
+printf '%s  %s\n' "$(logo_line 6)" "$(info "Shell" "$shell_name")"
+printf '%s  %s\n' "$(logo_line 7)" "$(info "CPU" "$cpu")"
+printf '%s  %s\n' "$(logo_line 8)" "$(info "Memory" "$mem")"
+printf '%s  %s\n' "$(logo_line 9)" "$(info "Processes" "$procs")"
+printf '                    %s\n' "$(info "Network" "$ipinfo")"
+printf '                    %s\n' "$(info "Packages" "$pkgmgr")"

@@ -58,19 +58,25 @@ Built-in commands:
   ls [args]         List files (system command)
   cat [file]        Show file contents (system command)
   ps [args]         List processes (system command)
+  top               Show running processes (system command)
   dmesg [args]      Show kernel messages (system command)
   ip/ifconfig       Network interface tools (system command)
   ping [host]       Test connectivity (system command)
   udhcpc            Request DHCP lease (system command)
   curl [url]        HTTP/HTTPS client (system command)
+  nano [file]       Edit text files (system command)
+  man [name]        Read manual pages (system command)
+  sysfetch          Show LeafoleOS system summary
+  lm                Leafole Manager (TUI file manager)
   apt/apt-get       Package management (Debian/Ubuntu-compatible tooling)
   dpkg/dpkg-query   Package database/query tools
   reboot            Reboot the system
   poweroff          Power off the system
   exit              Exit the shell (returns to init)
 
-Autocomplete:
+Keys:
   TAB               Complete command/path (basic). Press TAB twice to list options.
+  Up/Down           Navigate command history.
 
 Any other command is executed from the system PATH.
 EOF

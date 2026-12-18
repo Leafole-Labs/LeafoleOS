@@ -1,0 +1,12 @@
+.TH SYSFETCH 1 "LeafoleOS" "0.4.2-dev" "LeafoleOS Commands"
+.SH NAME
+sysfetch \- display LeafoleOS system information
+.SH SYNOPSIS
+.B sysfetch
+.SH DESCRIPTION
+Shows a small LeafoleOS-branded system summary including OS version, kernel, uptime, CPU, memory, process count, and basic network info.
+.PP
+It reads real system data from /proc, /etc/os-release, and uname. Missing fields are shown as unavailable.
+.SH SEE ALSO
+.BR leafole (7),
+.BR uname (1)

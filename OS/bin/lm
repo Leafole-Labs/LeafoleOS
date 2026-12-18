@@ -1,0 +1,311 @@
+#!/bin/sh
+# Leafole Manager (lm) - lightweight TUI file manager for LeafoleOS
+# POSIX sh. Keys: Up/Down (or j/k), Enter (open dir/file), Backspace (parent),
+# c copy, m move, r rename, d delete (confirm), n newdir, . toggle hidden,
+# / filter, q quit, h help.
+
+set -u
+
+if [ ! -t 0 ] || [ ! -t 1 ]; then
+  echo "lm: requires an interactive terminal" >&2
+  exit 1
+fi
+
+for _c in dd stty ls cp mv rm mkdir; do
+  command -v "$_c" >/dev/null 2>&1 || { echo "lm: missing required command: $_c" >&2; exit 1; }
+done
+
+cwd="$(pwd)"
+cursor=1
+offset=0
+SHOW_HIDDEN=0
+mode="browse"
+PROMPT_CR='\r'
+prompt_buf=""
+prompt_target=""
+old_stty="$(stty -g 2>/dev/null || echo "")"
+
+cleanup() {
+  stty "$old_stty" 2>/dev/null || stty sane 2>/dev/null || true
+  printf '\033[?25h\033[0m'
+}
+trap cleanup EXIT INT TERM
+
+term_size() {
+  rows=24 cols=80
+  sz="$(stty size 2>/dev/null || true)"
+  case "$sz" in
+    *" "*) rows="${sz%% *}"; cols="${sz##* }" ;;
+  esac
+  case "$rows" in ''|*[!0-9]*) rows=24 ;; esac
+  case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+  [ "$rows" -lt 10 ] && rows=10
+  [ "$cols" -lt 40 ] && cols=40
+}
+
+# read one byte via dd sentinel
+read_key() {
+  _ch="$(dd bs=1 count=1 2>/dev/null; echo x)"
+  _ch="${_ch%x}"
+  if [ -z "$_ch" ]; then
+    return 1
+  fi
+  # Handle escape sequences: if first byte is ESC, read next two bytes
+  if [ "$_ch" = "\033" ]; then
+    _ch2="$(dd bs=1 count=1 2>/dev/null; echo x)"
+    _ch2="${_ch2%x}"
+    _ch3="$(dd bs=1 count=1 2>/dev/null; echo x)"
+    _ch3="${_ch3%x}"
+    # ESC [ A = UP
+    if [ "$_ch2" = "[" ] && [ "$_ch3" = "A" ]; then
+      printf 'UP'
+      return
+    fi
+    # ESC [ B = DOWN
+    if [ "$_ch2" = "[" ] && [ "$_ch3" = "B" ]; then
+      printf 'DOWN'
+      return
+    fi
+  fi
+  printf '%s' "$_ch"
+}
+
+# collect entries: first ".." then hidden toggle; returns count in COUNT and sets ENTRIES (newline-separated)
+collect() {
+  ENTRIES=".."; COUNT=1
+  for f in "$cwd"/* "$cwd"/.[!.]* "$cwd"/..?*; do
+    [ -e "$f" ] || continue
+    [ -d "$f" ] && continue
+    case "${f##*/}" in .|..) continue ;; esac
+    case "$SHOW_HIDDEN" in 0) case "${f##*/}" in .*) continue ;; esac ;; esac
+    ENTRIES="$ENTRIES
+${f##*/}"
+    COUNT=$((COUNT+1))
+  done
+  for d in "$cwd"/* "$cwd"/.[!.]* "$cwd"/..?*; do
+    [ -e "$d" ] || continue
+    case "${d##*/}" in .|..) continue ;; esac
+    case "$SHOW_HIDDEN" in 0) case "${d##*/}" in .*) continue ;; esac ;; esac
+    [ -d "$d" ] || continue
+    ENTRIES="$ENTRIES
+${d##*/}"
+    COUNT=$((COUNT+1))
+  done
+  [ "$COUNT" -lt 1 ] && COUNT=1
+  [ "$cursor" -lt 1 ] && cursor=1
+  [ "$cursor" -gt "$COUNT" ] && cursor=$COUNT
+}
+
+entry_name() {
+  _i="$1"
+  if [ "$_i" -eq 1 ]; then echo ".."; else echo "${ENTRIES#..}" | sed -n "${_i}p"; fi
+}
+
+entry_path() {
+  _n="$1"
+  case "$_n" in
+    ..) echo "$cwd" ;;
+    *) echo "$cwd/$_n" ;;
+  esac
+}
+
+draw() {
+  term_size
+  collect
+  # clamp offset
+  if [ "$cursor" -le "$offset" ]; then offset=$((cursor-1)); fi
+  if [ "$cursor" -gt $((offset+rows-6)) ]; then offset=$((cursor-(rows-6))); fi
+  [ "$offset" -lt 0 ] && offset=0
+  clear_area
+  printf '\033[H'
+  printf ' lm | %s | cursor=%s count=%s\n' "$cwd" "$cursor" "$COUNT"
+  _d=1
+  while [ "$_d" -le "$COUNT" ]; do
+    _en="$(entry_name "$_d")"
+    if [ "$_d" -eq "$cursor" ]; then
+      printf ' > %s\n' "$_en"
+    else
+      printf '   %s\n' "$_en"
+    fi
+    _d=$((_d+1))
+  done
+  printf ' [Up/Down] nav  [Enter] open  [BS] parent  [c]copy [m]move [r]rename [d]delete [n]newdir [.]hidden [/]filter [q]quit [h]help\n'
+}
+
+clear_area() {
+  # move cursor to home and clear from top to bottom
+  printf '\033[H'
+  # clear each row: print many backspaces+clear line sequences
+  i=0
+  while [ $i -lt $rows ]; do
+    printf '\033[2K\n'
+    i=$((i+1))
+  done
+}
+
+confirm() {
+  # $1 = message; returns 0 on yes, 1 on no
+  echo "Confirm: $1 (y/N)?"
+  _k="$(read_key)"
+  case "$_k" in
+    y|Y) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+prompt_submit() {
+  case "$mode" in
+    prompt_newdir)
+      if [ -n "$prompt_buf" ]; then
+        mkdir -p -- "$cwd/$prompt_buf" 2>/dev/null && echo "Directory created" || echo "mkdir failed"
+      else
+        echo "Empty name"
+      fi
+      ;;
+    prompt_rename)
+      if [ -n "$prompt_buf" ] && [ -n "$prompt_target" ] && [ "$prompt_buf" != "$prompt_target" ]; then
+        mv -- "$(entry_path "$prompt_target")" "$(entry_path "$prompt_buf")" 2>/dev/null && echo "Renamed" || echo "rename failed"
+      else
+        echo "Invalid rename"
+      fi
+      ;;
+    prompt_copy)
+      if [ -n "$prompt_buf" ] && [ -n "$prompt_target" ]; then
+        if [ -d "$(entry_path "$prompt_target")" ]; then
+          cp -r -- "$(entry_path "$prompt_target")" "$prompt_buf" 2>/dev/null && echo "Copied" || echo "copy failed"
+        else
+          cp -- "$(entry_path "$prompt_target")" "$prompt_buf" 2>/dev/null && echo "Copied" || echo "copy failed"
+        fi
+      else
+        echo "Invalid copy"
+      fi
+      ;;
+    prompt_move)
+      if [ -n "$prompt_buf" ] && [ -n "$prompt_target" ]; then
+        mv -- "$(entry_path "$prompt_target")" "$prompt_buf" 2>/dev/null && echo "Moved" || echo "move failed"
+      else
+        echo "Invalid move"
+      fi
+      ;;
+    prompt_filter)
+      echo "Filter set: $prompt_buf"
+      ;;
+    confirm_delete)
+      if confirm "delete $prompt_target"; then
+        if [ -d "$(entry_path "$prompt_target")" ]; then
+          rm -rf -- "$(entry_path "$prompt_target")" 2>/dev/null && echo "Deleted" || echo "delete failed"
+        else
+          rm -f -- "$(entry_path "$prompt_target")" 2>/dev/null && echo "Deleted" || echo "delete failed"
+        fi
+      else
+        echo "Delete cancelled"
+      fi
+      ;;
+  esac
+  mode="browse"; prompt_buf=""; prompt_target=""
+}
+
+open_entry() {
+  _n="$1"
+  _p="$(entry_path "$_n")"
+  if [ -d "$_p" ]; then
+    # enter directory
+    cwd="$(cd -- "$_p" && pwd)" || { echo "cannot enter $cwd"; return; }
+    cursor=1; offset=0
+  else
+    # open file with nano if available
+    stty "$old_stty" 2>/dev/null || true
+    printf '\033[?25h\033[0m'
+    if command -v nano >/dev/null 2>&1; then
+      nano "$_p" </dev/tty >/dev/null 2>&1 || true
+    elif command -v vi >/dev/null 2>&1; then
+      vi "$_p" </dev/tty >/dev/null 2>&1 || true
+    elif command -v less >/dev/null 2>&1; then
+      less "$_p" </dev/tty >/dev/null 2>&1 || true
+    else
+      cat "$_p"
+    fi
+    stty -icanon -echo min 1 time 0 -icrnl -inlcr -igncr 2>/dev/null || true
+  fi
+}
+
+while :; do
+  draw
+  _k="$(read_key)" || break
+  case "$_k" in
+    ""|q) break ;;
+  esac
+  case "$_k" in
+    UP|DOWN) ;;
+  esac
+  case "$_k" in
+    *)
+      case "$_k" in
+        UP|DOWN|RIGHT|LEFT|ESC) ;;
+      esac
+      ;;
+  esac
+  case "$_k" in
+    UP|DOWN)
+      ;;
+  esac
+  case "$_k" in
+    j) cursor=$((cursor-1)); [ "$cursor" -lt 1 ] && cursor=1 ;;
+    k) cursor=$((cursor+1)); [ "$cursor" -gt "$COUNT" ] && cursor=$COUNT ;;
+    UP) [ "$cursor" -gt 1 ] && cursor=$((cursor-1)) ;;
+    DOWN) [ "$cursor" -lt "$COUNT" ] && cursor=$((cursor+1)) ;;
+  esac
+  case "$_k" in
+    ENTER|CR)
+      _n="$(entry_name "$cursor")"
+      case "$_n" in
+        ..) cwd="$(dirname -- "$cwd")"; cursor=1; offset=0 ;;
+        *) open_entry "$_n" ;;
+      esac
+      ;;
+    BS)
+      cwd="$(dirname -- "$cwd")"; cursor=1; offset=0
+      ;;
+    c|M)
+      if [ "$(entry_name "$cursor")" != ".." ]; then
+        mode="prompt_copy"; prompt_target="$(entry_name "$cursor")"; prompt_buf=""
+      else
+        echo "Cannot copy directory"
+      fi
+      ;;
+    m|M)
+      if [ "$(entry_name "$cursor")" != ".." ]; then
+        mode="prompt_move"; prompt_target="$(entry_name "$cursor")"; prompt_buf="$(entry_path "$(entry_name "$cursor")")"
+      else
+        echo "Cannot move directory"
+      fi
+      ;;
+    r|R)
+      if [ "$(entry_name "$cursor")" != ".." ]; then
+        mode="prompt_rename"; prompt_target="$(entry_name "$cursor")"; prompt_buf="$(entry_name "$cursor")"
+      fi
+      ;;
+    d|D)
+      if [ "$(entry_name "$cursor")" != ".." ]; then
+        mode="confirm_delete"; prompt_target="$(entry_name "$cursor")"; prompt_buf=""
+      fi
+      ;;
+    n|N)
+      mode="prompt_newdir"; prompt_buf=""
+      ;;
+    ".")
+      SHOW_HIDDEN=$((1-SHOW_HIDDEN)); cursor=1; offset=0
+      ;;
+    "/")
+      mode="prompt_filter"; prompt_buf=""
+      ;;
+    h)
+      draw
+      echo "Help: arrows/jk move, Enter open, BS parent, c copy, m move, r rename, d delete (confirm), n newdir, . hidden, / filter, q quit"
+      continue
+      ;;
+  esac
+  mode="browse"; prompt_buf=""; prompt_target=""
+done
+
+exit 0

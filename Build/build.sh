@@ -1106,6 +1106,12 @@ install_expanded_userspace() {
 		return 1
 	}
 
+	# bash (needed for scripts/pipelines compatibility)
+	for src in /usr/bin/bash /bin/bash "$extra_root/usr/bin/bash"; do
+		[ -x "$src" ] && copy_bin_if_present "$src" /usr/bin/bash && break
+	done
+	[ -x "$INITRAMFS_WORK/usr/bin/bash" ] && [ ! -e "$INITRAMFS_WORK/bin/bash" ] && ln -sf ../usr/bin/bash "$INITRAMFS_WORK/bin/bash" 2>/dev/null || true
+
 	# git
 	if ! [ -x "$INITRAMFS_WORK/usr/bin/git" ]; then
 		for src in /usr/bin/git "$extra_root/usr/bin/git"; do

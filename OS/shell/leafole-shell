@@ -565,6 +565,122 @@ fi
 
 echo "Type 'help' for a list of commands."
 
+_trim() {
+	# trim leading/trailing whitespace
+	printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+_has_shell_meta() {
+	# pipes/redirections/subshell/grouping/compound operators
+	case "$1" in
+		*'|'*|*'>'*|*'<'*|*';'*|*'&&'*|*'||'*|*'`'*|*'$('*|*')'*|*'('* ) return 0 ;;
+	esac
+	return 1
+}
+
+_has_quotes() {
+	case "$1" in *"'"*|*'"'* ) return 0 ;; esac
+	return 1
+}
+
+_first_token() {
+	# extract first token (rough) for builtin detection
+	printf '%s' "$1" | awk '{print $1}'
+}
+
+_run_simple_external() {
+	_line="$1"
+	_cmd="$(_first_token "$_line")"
+	[ -n "$_cmd" ] || return 0
+
+	# explicit shell execution for scripts: sh script.sh / bash script.sh
+	case "$_cmd" in
+		sh|bash)
+			_run_shell_line "$_line"
+			return $?
+			;;
+	esac
+
+	# resolve command path for better errors and CRLF-shebang handling
+	_cmdpath=""
+	case "$_cmd" in
+		*/*)
+			_cmdpath="$_cmd"
+			;;
+		*)
+			_cmdpath="$(command -v "$_cmd" 2>/dev/null || true)"
+			;;
+	esac
+
+	if [ -z "$_cmdpath" ]; then
+		case "$_cmd" in
+			*/*|.*)
+				if [ -e "$_cmd" ]; then echo "leafole: $_cmd: Permission denied" >&2; return 126; fi
+				echo "leafole: $_cmd: No such file or directory" >&2; return 127
+				;;
+			*) echo "leafole: $_cmd: command not found" >&2; return 127 ;;
+		esac
+	fi
+	case "$_cmd" in
+		*/*|.*)
+			if [ ! -e "$_cmdpath" ]; then echo "leafole: $_cmd: No such file or directory" >&2; return 127; fi
+			;;
+	esac
+	if [ -d "$_cmdpath" ]; then echo "leafole: $_cmd: Is a directory" >&2; return 126; fi
+	if [ ! -x "$_cmdpath" ]; then echo "leafole: $_cmd: Permission denied" >&2; return 126; fi
+
+	# CRLF shebang handling for direct script execution
+	if [ -f "$_cmdpath" ]; then
+		_firstline="$(sed -n '1p' "$_cmdpath" 2>/dev/null | tr -d '\r')"
+		case "$_firstline" in
+			'#!'*)
+				if sed -n '1p' "$_cmdpath" 2>/dev/null | grep -q "$(printf '\r')"; then
+					_interp="$(printf '%s' "$_firstline" | sed 's/^#![[:space:]]*//')"
+					_interp_cmd="${_interp%% *}"
+					_interp_arg=""
+					case "$_interp" in *" "*) _interp_arg="${_interp#* }" ;; esac
+					_interp_base="$(basename "$_interp_cmd" 2>/dev/null || echo "$_interp_cmd")"
+					if [ ! -x "$_interp_cmd" ] && command -v "$_interp_base" >/dev/null 2>&1; then
+						_interp_cmd="$(command -v "$_interp_base")"
+					fi
+					if [ -x "$_interp_cmd" ] || command -v "$_interp_cmd" >/dev/null 2>&1; then
+						# rebuild args via shell-c but force interpreter
+						_rest="${_line#$_cmd}"
+						(
+							trap - INT QUIT
+							if [ -n "$_interp_arg" ]; then
+								exec "$_interp_cmd" $_interp_arg "$_cmdpath" $_rest
+							else
+								exec "$_interp_cmd" "$_cmdpath" $_rest
+							fi
+						)
+						return $?
+					fi
+					echo "leafole: $_cmd: bad interpreter: ${_interp_cmd:-unknown}" >&2
+					return 126
+				fi
+				;;
+		esac
+	fi
+
+	# normal execution through system shell for proper arg/quote handling
+	_run_shell_line "$_line"
+	return $?
+}
+
+_run_shell_line() {
+	_line="$1"
+	# Use system shell for pipes/redirections/quotes/compound syntax (real OS pipes/redirs).
+	# Prefer bash for compatibility when available, else /bin/sh.
+	_sh="/bin/sh"
+	command -v bash >/dev/null 2>&1 && _sh="$(command -v bash)"
+	(
+		trap - INT QUIT
+		exec "$_sh" -c "$_line"
+	)
+	return $?
+}
+
 while true; do
 	# Prompt: leafoleos:/path$
 	_cwd="$(pwd 2>/dev/null || echo /)"
@@ -586,8 +702,12 @@ while true; do
 	_interrupted=0
 
 	# Trim leading/trailing whitespace (simple).
+	_cmdline_trim="$(_trim "$_cmdline")"
+	[ -z "$_cmdline_trim" ] && continue
+
+	# For builtins parsing, extract first token (simple)
 	# shellcheck disable=SC2086
-	set -- $_cmdline
+	set -- $_cmdline_trim
 	_cmd="$1"
 	[ -z "$_cmd" ] && continue
 
@@ -608,8 +728,7 @@ while true; do
 			show_version
 			;;
 		uname)
-			shift
-			command uname "$@"
+			if _has_shell_meta "$_cmdline_trim" || _has_quotes "$_cmdline_trim"; then _run_shell_line "$_cmdline"; else shift; command uname "$@"; fi
 			;;
 		sysinfo)
 			show_sysinfo
@@ -621,10 +740,16 @@ while true; do
 			show_history
 			;;
 		cd)
-			shift
-			_target="${1:-$HOME}"
+			# preserve spaces in path when quoted/simple
+			_target="${_cmdline_trim#cd}"
+			_target="$(_trim "$_target")"
+			# strip surrounding quotes
+			case "$_target" in
+				\"*\"|\'*\') _target="${_target#?}"; _target="${_target%?}" ;;
+			esac
+			[ -z "$_target" ] && _target="$HOME"
 			if ! cd -- "$_target" 2>/dev/null; then
-				echo "cd: $_target: No such file or directory"
+				echo "cd: $_target: No such file or directory" >&2
 			fi
 			;;
 		pwd)
@@ -644,27 +769,19 @@ while true; do
 			: > /run/leafole.poweroff 2>/dev/null || true
 			break
 			;;
-		# Common commands: run directly for predictable behavior.
 		echo)
-			shift
-			echo "$@"
+			if _has_shell_meta "$_cmdline_trim" || _has_quotes "$_cmdline_trim"; then
+				_run_shell_line "$_cmdline"
+			else
+				shift
+				echo "$@"
+			fi
 			;;
 		*)
-			# Execute via PATH. Run in a subshell so we can restore default SIGINT
-			# for the foreground command (the shell itself traps INT).
-			if command -v "$_cmd" >/dev/null 2>&1; then
-				shift
-				(
-					trap - INT QUIT
-					exec "$_cmd" "$@"
-				)
-				_status=$?
-				# 130 = 128+SIGINT; show a newline is handled by trap, but be tidy.
-				if [ "$_status" -eq 130 ]; then
-					:
-				fi
+			if _has_shell_meta "$_cmdline_trim" || _has_quotes "$_cmdline_trim"; then
+				_run_shell_line "$_cmdline"
 			else
-				echo "leafole: $_cmd: command not found"
+				_run_simple_external "$_cmdline_trim"
 			fi
 			;;
 	esac

@@ -6,7 +6,14 @@ LeafoleOS is an independent operating system project built around the Linux kern
 
 ## Current version
 
-**0.6.0-dev — Expanded Userspace** (evolution of 0.5.1).
+**0.6.1-dev — Shell Compatibility** (evolution of 0.6.0).
+
+### What 0.6.1 adds over 0.6.0
+- `leafole-shell`: suporte a pipelines (`|`), redirecionamentos (`>`, `>>`, `<`, `2>`, `2>&1`) e execução de linhas compostas via shell do sistema (pipes/redirs reais).
+- Execução de scripts: melhor tratamento de `./script.sh`/caminhos, shebang CRLF, mensagens de erro claras (não encontrado/permissão/interpreter ausente), suporte a `sh script.sh` e `bash script.sh`.
+- Parser melhorado para aspas/argumentos em comandos simples.
+
+### What 0.6.0 added
 
 ### What 0.6.0 adds over 0.5.1
 - Expanded userspace tooling in the ISO (best-effort, packaged by build): `git`, `vim-tiny` (`vim`), `wget`, `less`, `tree`, `file`, `zip`, `unzip`, `tar`, `rsync`, `tmux`, `htop`, `iotop` (`iotop-c`), `lsof`, `strace`, `ethtool`, `traceroute`, `smartctl`, `lspci`, `lsusb`, `kmod` (`lsmod/modprobe/modinfo/insmod/rmmod/depmod`).

@@ -6,19 +6,23 @@ LeafoleOS is an independent operating system project built around the Linux kern
 
 ## Current version
 
-**0.5.1-dev — Persistent Installation** (evolution of 0.5.0 Terminal-first Evolution).
+**0.6.0-dev — Expanded Userspace** (evolution of 0.5.1).
 
-### What 0.5.1 adds over 0.5.0
+### What 0.6.0 adds over 0.5.1
+- Expanded userspace tooling in the ISO (best-effort, packaged by build): `git`, `vim-tiny` (`vim`), `wget`, `less`, `tree`, `file`, `zip`, `unzip`, `tar`, `rsync`, `tmux`, `htop`, `iotop` (`iotop-c`), `lsof`, `strace`, `ethtool`, `traceroute`, `smartctl`, `lspci`, `lsusb`, `kmod` (`lsmod/modprobe/modinfo/insmod/rmmod/depmod`).
+- Data/runtime files included where needed: git-core helpers, vim runtime (tiny), terminfo, `pci.ids`/`usb.ids`, smartmontools data, file magic DB.
+- Build script: additive `install_expanded_userspace()` packaging step (uses host binaries and/or extracted official Debian/Ubuntu packages).
+
+### What 0.5.1 already provided
 - Official installer command: `los-install` (interactive TUI).
 - Disk installation workflow (partition, format, copy system, configure, install GRUB).
 - Installed-system boot path in init (`root=UUID/LABEL/device` handoff with `switch_root`, gated; ISO boot path preserved).
 - Installer runtime tooling packaged in initramfs (best-effort): `sfdisk`, `mkfs.ext4`, `mkswap`, `e2fsck`, `rsync`, `grub-install` + i386-pc GRUB modules.
-- Man page: `los-install(8)`.
-- Documentation updated for install/persistence/recovery.
 
 ### Current status (honest)
-- Implemented and syntax-checked: init root-handoff path, build packaging additions, `los-install` TUI/script, man page, README.
-- Not declared complete without real tests: disk installation boot, persistence after reboot, APT/DPKG persistence after reboot must be validated on real QEMU/VirtualBox runs.
+- Implemented and syntax-checked: 0.6 userspace packaging, config/version bump, build script additive integration.
+- Static checks performed: ISO build succeeded, required binaries present in initramfs, shared-library dependencies resolved for packaged tools.
+- Not declared complete without real tests: boot/runtime behavior of all tools in LeafoleOS, hardware-dependent tools (smartctl/ethtool/lsusb/lspci/iotop/modprobe), and QEMU/VirtualBox boot tests.
 
 ## Requirements
 
@@ -118,6 +122,34 @@ apt update
 apt install <package>
 apt remove <package>
 dpkg -l
+```
+
+## Expanded userspace (0.6)
+
+Examples:
+```bash
+git --version
+vim --version
+wget --version
+less --version
+tree --version
+file /bin/sh
+zip --version
+unzip -v
+tar --version
+rsync --version
+tmux -V
+htop --version
+iotop --version
+lsof -v
+strace -V
+ethtool --version
+traceroute --version
+smartctl --version
+lspci --version
+lsusb --version
+lsmod
+modprobe --version
 ```
 
 Note: package compatibility depends on the bundled userland ABI and repositories configured in the image.

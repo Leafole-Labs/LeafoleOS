@@ -1084,6 +1084,155 @@ NANORC
 
 install_terminal_tools || warn "Failed to install terminal tools (continuing)"
 
+install_expanded_userspace() {
+	# 0.6.0 Expanded Userspace: package additional terminal tools (best-effort).
+	# Prefer host binaries (same pattern as existing build) and fallback to extracted debs.
+	local extra_root="${LEAFOLE_EXTRA_PKGS:-/tmp/leafoleos-pkgs}"
+	local b
+
+	copy_bin_if_present() {
+		local src="$1" dest="$2"
+		[ -x "$src" ] || return 1
+		copy_runtime_libs "$src" "$dest" 2>/dev/null || return 1
+		return 0
+	}
+
+	# Resolve binary: host first, then extracted package root.
+	resolve_bin() {
+		local name="$1" host="$2" fallback="$3"
+		if [ -n "$host" ] && [ -x "$host" ]; then echo "$host"; return 0; fi
+		if [ -n "$fallback" ] && [ -x "$fallback" ]; then echo "$fallback"; return 0; fi
+		command -v "$name" 2>/dev/null && return 0
+		return 1
+	}
+
+	# git
+	if ! [ -x "$INITRAMFS_WORK/usr/bin/git" ]; then
+		for src in /usr/bin/git "$extra_root/usr/bin/git"; do
+			[ -x "$src" ] && copy_bin_if_present "$src" /usr/bin/git && break
+		done
+	fi
+	# git helpers
+	if [ -d /usr/lib/git-core ]; then
+		mkdir -p "$INITRAMFS_WORK/usr/lib/git-core"
+		for p in /usr/lib/git-core/*; do
+			[ -e "$p" ] || continue
+			if [ -d "$p" ]; then mkdir -p "$INITRAMFS_WORK$p"; cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+			else cp -a "$p" "$INITRAMFS_WORK$p" 2>/dev/null || true; [ -x "$p" ] && copy_runtime_libs "$p" "$p" 2>/dev/null || true; fi
+		done
+	fi
+	[ -d "$extra_root/usr/lib/git-core" ] && mkdir -p "$INITRAMFS_WORK/usr/lib/git-core" && cp -a "$extra_root/usr/lib/git-core/." "$INITRAMFS_WORK/usr/lib/git-core/" 2>/dev/null || true
+	for p in /usr/share/git-core /usr/libexec/git-core; do [ -d "$p" ] && mkdir -p "$INITRAMFS_WORK$p" && cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true; done
+
+	# vim-tiny
+	if ! [ -x "$INITRAMFS_WORK/usr/bin/vim.tiny" ]; then
+		for src in /usr/bin/vim.tiny "$extra_root/usr/bin/vim.tiny"; do
+			[ -x "$src" ] && copy_bin_if_present "$src" /usr/bin/vim.tiny && break
+		done
+	fi
+	if [ -x "$INITRAMFS_WORK/usr/bin/vim.tiny" ] && [ ! -e "$INITRAMFS_WORK/usr/bin/vim" ]; then
+		ln -sf vim.tiny "$INITRAMFS_WORK/usr/bin/vim" 2>/dev/null || true
+	fi
+	for p in /usr/share/vim/vim91 /usr/share/vim/vim90 /usr/share/vim/vim82 "$extra_root/usr/share/vim/vim91" "$extra_root/usr/share/vim/vim90"; do
+		[ -d "$p" ] && mkdir -p "$INITRAMFS_WORK$p" && cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+	done
+	for p in /etc/vim/vimrc.tiny "$extra_root/etc/vim/vimrc.tiny"; do
+		[ -f "$p" ] && mkdir -p "$INITRAMFS_WORK/etc/vim" && cp -f "$p" "$INITRAMFS_WORK/etc/vim/vimrc.tiny" 2>/dev/null || true
+	done
+
+	# wget (real binary preferred over busybox applet)
+	for src in /usr/bin/wget "$extra_root/usr/bin/wget"; do
+		[ -x "$src" ] && copy_bin_if_present "$src" /usr/bin/wget && break
+	done
+
+	# simple binaries
+	for spec in \
+		"tree:/usr/bin/tree:$extra_root/usr/bin/tree" \
+		"file:/usr/bin/file:$extra_root/usr/bin/file" \
+		"zip:/usr/bin/zip:$extra_root/usr/bin/zip" \
+		"unzip:/usr/bin/unzip:$extra_root/usr/bin/unzip" \
+		"tmux:/usr/bin/tmux:$extra_root/usr/bin/tmux" \
+		"htop:/usr/bin/htop:$extra_root/usr/bin/htop" \
+		"lsof:/usr/bin/lsof:$extra_root/usr/bin/lsof" \
+		"strace:/usr/bin/strace:$extra_root/usr/bin/strace" \
+		"ethtool:/usr/sbin/ethtool:$extra_root/usr/sbin/ethtool" \
+		"smartctl:/usr/sbin/smartctl:$extra_root/usr/sbin/smartctl" \
+		"lspci:/usr/bin/lspci:$extra_root/usr/bin/lspci" \
+		"lsusb:/usr/bin/lsusb:$extra_root/usr/bin/lsusb" \
+		"iotop-c:/usr/sbin/iotop-c:$extra_root/usr/sbin/iotop-c"; do
+		name="${spec%%:*}"; rest="${spec#*:}"; hostp="${rest%%:*}"; fb="${rest#*:}"
+		dest="/usr/bin/$name"
+		case "$name" in ethtool|smartctl|iotop-c) dest="/usr/sbin/$name" ;; esac
+		[ -x "$INITRAMFS_WORK$dest" ] && continue
+		for src in "$hostp" "$fb"; do
+			[ -x "$src" ] && copy_bin_if_present "$src" "$dest" && break
+		done
+	done
+
+	# traceroute (binary name may be traceroute-nanog)
+	if ! [ -x "$INITRAMFS_WORK/usr/bin/traceroute" ]; then
+		for src in /usr/bin/traceroute /usr/bin/traceroute-nanog "$extra_root/usr/bin/traceroute-nanog" "$extra_root/usr/bin/traceroute"; do
+			[ -x "$src" ] && copy_bin_if_present "$src" /usr/bin/traceroute && break
+		done
+	fi
+
+	# iotop convenience symlink
+	if [ -x "$INITRAMFS_WORK/usr/sbin/iotop-c" ] && [ ! -e "$INITRAMFS_WORK/usr/sbin/iotop" ]; then
+		ln -sf iotop-c "$INITRAMFS_WORK/usr/sbin/iotop" 2>/dev/null || true
+	fi
+	if [ -x "$INITRAMFS_WORK/usr/sbin/iotop" ] && [ ! -e "$INITRAMFS_WORK/usr/bin/iotop" ]; then
+		mkdir -p "$INITRAMFS_WORK/usr/bin"; ln -sf ../sbin/iotop "$INITRAMFS_WORK/usr/bin/iotop" 2>/dev/null || true
+	fi
+
+	# kmod tools (prefer host, also present in busybox)
+	for t in lsmod modprobe modinfo insmod rmmod depmod; do
+		for src in "/usr/sbin/$t" "/usr/bin/$t" "/sbin/$t" "/bin/$t" "$extra_root/usr/sbin/$t" "$extra_root/usr/bin/$t"; do
+			[ -x "$src" ] && copy_bin_if_present "$src" "/usr/sbin/$t" && break
+		done
+	done
+
+	# data files
+	for f in /usr/share/misc/magic.mgc "$extra_root/usr/share/misc/magic.mgc" /usr/lib/file/magic.mgc "$extra_root/usr/lib/file/magic.mgc"; do
+		[ -f "$f" ] && mkdir -p "$INITRAMFS_WORK$(dirname "$f")" && cp -f "$f" "$INITRAMFS_WORK$f" 2>/dev/null || true
+	done
+	for f in /usr/share/misc/pci.ids /usr/share/misc/pci.ids.gz "$extra_root/usr/share/misc/pci.ids" "$extra_root/usr/share/misc/pci.ids.gz"; do
+		[ -f "$f" ] && mkdir -p "$INITRAMFS_WORK/usr/share/misc" && cp -f "$f" "$INITRAMFS_WORK/usr/share/misc/" 2>/dev/null || true
+	done
+	for f in /usr/share/misc/usb.ids /usr/share/misc/usb.ids.gz "$extra_root/usr/share/misc/usb.ids" "$extra_root/usr/share/misc/usb.ids.gz" /var/lib/usbutils/usb.ids "$extra_root/var/lib/usbutils/usb.ids"; do
+		[ -f "$f" ] && mkdir -p "$INITRAMFS_WORK$(dirname "$f")" && cp -f "$f" "$INITRAMFS_WORK$(dirname "$f")/" 2>/dev/null || true
+	done
+	for p in /usr/share/smartmontools "$extra_root/usr/share/smartmontools"; do
+		[ -d "$p" ] && mkdir -p "$INITRAMFS_WORK$p" && cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+	done
+	for p in /usr/share/hwdata "$extra_root/usr/share/hwdata"; do
+		[ -d "$p" ] && mkdir -p "$INITRAMFS_WORK$p" && cp -a "$p/." "$INITRAMFS_WORK$p/" 2>/dev/null || true
+	done
+
+	# Copy shared libs from extracted package root (covers libs missing on host ldd)
+	if [ -d "$extra_root/usr/lib/x86_64-linux-gnu" ]; then
+		mkdir -p "$INITRAMFS_WORK/usr/lib/x86_64-linux-gnu"
+		for lib in "$extra_root/usr/lib/x86_64-linux-gnu"/*.so*; do
+			[ -e "$lib" ] || continue
+			_base="$(basename "$lib")"
+			[ -e "$INITRAMFS_WORK/usr/lib/x86_64-linux-gnu/$_base" ] && continue
+			cp -a "$lib" "$INITRAMFS_WORK/usr/lib/x86_64-linux-gnu/$_base" 2>/dev/null || true
+		done
+	fi
+	if [ -d "$extra_root/lib/x86_64-linux-gnu" ]; then
+		mkdir -p "$INITRAMFS_WORK/lib/x86_64-linux-gnu"
+		for lib in "$extra_root/lib/x86_64-linux-gnu"/*.so*; do
+			[ -e "$lib" ] || continue
+			_base="$(basename "$lib")"
+			[ -e "$INITRAMFS_WORK/lib/x86_64-linux-gnu/$_base" ] && continue
+			cp -a "$lib" "$INITRAMFS_WORK/lib/x86_64-linux-gnu/$_base" 2>/dev/null || true
+		done
+	fi
+
+	ok "Installed expanded userspace tools (0.6 best-effort)"
+}
+
+install_expanded_userspace || warn "Failed to install expanded userspace tools (continuing)"
+
 install_installer_runtime() {
 	# Additive: tools needed by los-install (disk install / GRUB / mkfs / copy).
 	# Best-effort; warns on missing host tools.

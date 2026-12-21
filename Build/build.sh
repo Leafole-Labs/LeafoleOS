@@ -528,9 +528,9 @@ ok "Using kernel image: $EXISTING_KERNEL"
 pack_initramfs() {
 	# Emits cpio newc archive to stdout from current directory.
 	if [ "$CPIO_BIN" = "cpio" ]; then
-		find . -print0 | cpio --null -o --format=newc 2>/dev/null
+		find . -print0 | cpio --null -o --format=newc --owner=+0:+0 2>/dev/null
 	elif [ "$CPIO_BIN" = "bsdcpio" ]; then
-		find . -print0 | bsdcpio --null -o --format=newc 2>/dev/null
+		find . -print0 | bsdcpio --null -o --format=newc --uid 0 --gid 0 2>/dev/null
 	elif [ "$CPIO_BIN" = "python3-cpio" ]; then
 		python3 - <<'PYCPIO'
 import os, sys, stat
@@ -547,8 +547,10 @@ def cpio_newc(files):
             with open(path,'rb') as f: data = f.read()
         else:
             data = b''
+        uid = 0
+        gid = 0
         hdr = "070701{ino:08x}{mode:08x}{uid:08x}{gid:08x}{nlink:08x}{mtime:08x}{filesize:08x}{devmajor:08x}{devminor:08x}{rdevmajor:08x}{rdevminor:08x}{namesize:08x}{check:08x}".format(
-            ino=ino%0xFFFFFFFF, mode=st.st_mode, uid=st.st_uid, gid=st.st_gid,
+            ino=ino%0xFFFFFFFF, mode=st.st_mode, uid=uid, gid=gid,
             nlink=st.st_nlink, mtime=int(st.st_mtime), filesize=len(data),
             devmajor=0, devminor=0, rdevmajor=0, rdevminor=0, namesize=len(name), check=0
         ).encode('ascii')
@@ -647,8 +649,9 @@ mkdir -p \
 	"$INITRAMFS_WORK/etc/leafole" "$INITRAMFS_WORK/usr/bin" "$INITRAMFS_WORK/usr/sbin" \
 	"$INITRAMFS_WORK/usr/share/leafole" \
 	"$INITRAMFS_WORK/proc" "$INITRAMFS_WORK/sys" "$INITRAMFS_WORK/dev" \
-	"$INITRAMFS_WORK/run" "$INITRAMFS_WORK/tmp" "$INITRAMFS_WORK/root" "$INITRAMFS_WORK/var/log"
+	"$INITRAMFS_WORK/run" "$INITRAMFS_WORK/tmp" "$INITRAMFS_WORK/root" "$INITRAMFS_WORK/home" "$INITRAMFS_WORK/var/log"
 chmod 1777 "$INITRAMFS_WORK/tmp"
+chmod 0700 "$INITRAMFS_WORK/root"
 
 # Required LeafoleOS payload
 cp -f "$OS_DIR/init/init" "$INITRAMFS_WORK/init"

@@ -6,7 +6,15 @@ LeafoleOS is an independent operating system project built around the Linux kern
 
 ## Current version
 
-**0.6.1-dev — Shell Compatibility** (evolution of 0.6.0).
+**0.6.2-dev — Permission & Execution Fixes** (evolution of 0.6.1).
+
+### What 0.6.2 adds over 0.6.1
+- Correção no `leafole-shell`: resolução de comandos não falha mais quando `command -v` retorna nome de builtin/applet (caso busybox ash) — corrige falso `Permission denied` (ex.: `ls`).
+- Expansão de variáveis/globs em comandos simples (`$PATH`, `*`, etc.) tratada corretamente.
+- Carregamento opcional de `/etc/profile` e `~/.profile` (compatibilidade com instaladores que ajustam PATH).
+- Build/initramfs: ownership de arquivos no initramfs empacotado normalizado para root:root; `/home` criado; `/root` com permissão 0700.
+
+### What 0.6.1 added
 
 ### What 0.6.1 adds over 0.6.0
 - `leafole-shell`: suporte a pipelines (`|`), redirecionamentos (`>`, `>>`, `<`, `2>`, `2>&1`) e execução de linhas compostas via shell do sistema (pipes/redirs reais).

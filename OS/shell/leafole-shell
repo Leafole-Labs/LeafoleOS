@@ -5,6 +5,21 @@
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME="${HOME:-/root}"
 
+# Load optional profile for PATH/custom env (compatibility with user installers).
+# Keep system PATH entries present.
+_leafole_base_path="$PATH"
+if [ -r /etc/profile ]; then
+	. /etc/profile 2>/dev/null || true
+fi
+if [ -n "${HOME:-}" ] && [ -r "$HOME/.profile" ]; then
+	. "$HOME/.profile" 2>/dev/null || true
+fi
+case ":$PATH:" in
+	*":/usr/bin:"*) : ;;
+	*) PATH="$PATH:$_leafole_base_path" ;;
+esac
+export PATH
+
 # Load config and branding (system paths first, then relative-to-script for dev).
 # Preserve explicit history env override if provided.
 _leafole_hist_env="${LEAFOLE_SHELL_HISTORY+x}"
@@ -571,9 +586,9 @@ _trim() {
 }
 
 _has_shell_meta() {
-	# pipes/redirections/subshell/grouping/compound operators
+	# pipes/redirections/subshell/grouping/compound operators/expansions/globs
 	case "$1" in
-		*'|'*|*'>'*|*'<'*|*';'*|*'&&'*|*'||'*|*'`'*|*'$('*|*')'*|*'('* ) return 0 ;;
+		*'|'*|*'>'*|*'<'*|*';'*|*'&'*|*'`'*|*'$'*|*'('*|*')'*|*'*'*|*'?'*|*'['*|*']'* ) return 0 ;;
 	esac
 	return 1
 }
@@ -606,28 +621,28 @@ _run_simple_external() {
 	case "$_cmd" in
 		*/*)
 			_cmdpath="$_cmd"
+			if [ ! -e "$_cmdpath" ]; then echo "leafole: $_cmd: No such file or directory" >&2; return 127; fi
+			if [ -d "$_cmdpath" ]; then echo "leafole: $_cmd: Is a directory" >&2; return 126; fi
+			if [ ! -x "$_cmdpath" ]; then echo "leafole: $_cmd: Permission denied" >&2; return 126; fi
 			;;
 		*)
 			_cmdpath="$(command -v "$_cmd" 2>/dev/null || true)"
+			if [ -z "$_cmdpath" ]; then
+				echo "leafole: $_cmd: command not found" >&2
+				return 127
+			fi
+			# busybox ash returns builtin/applet name without '/'; delegate to system shell
+			case "$_cmdpath" in
+				*/*) : ;;
+				*)
+					_run_shell_line "$_line"
+					return $?
+					;;
+			esac
+			if [ -d "$_cmdpath" ]; then echo "leafole: $_cmd: Is a directory" >&2; return 126; fi
+			if [ ! -x "$_cmdpath" ]; then echo "leafole: $_cmd: Permission denied" >&2; return 126; fi
 			;;
 	esac
-
-	if [ -z "$_cmdpath" ]; then
-		case "$_cmd" in
-			*/*|.*)
-				if [ -e "$_cmd" ]; then echo "leafole: $_cmd: Permission denied" >&2; return 126; fi
-				echo "leafole: $_cmd: No such file or directory" >&2; return 127
-				;;
-			*) echo "leafole: $_cmd: command not found" >&2; return 127 ;;
-		esac
-	fi
-	case "$_cmd" in
-		*/*|.*)
-			if [ ! -e "$_cmdpath" ]; then echo "leafole: $_cmd: No such file or directory" >&2; return 127; fi
-			;;
-	esac
-	if [ -d "$_cmdpath" ]; then echo "leafole: $_cmd: Is a directory" >&2; return 126; fi
-	if [ ! -x "$_cmdpath" ]; then echo "leafole: $_cmd: Permission denied" >&2; return 126; fi
 
 	# CRLF shebang handling for direct script execution
 	if [ -f "$_cmdpath" ]; then
